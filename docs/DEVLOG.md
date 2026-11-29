@@ -256,3 +256,20 @@
     修复后 HOSTNAME=diablo-pc 闭环验证通过。
 - 测试：137 个用例（vitest，L1-L5 无外部网络）+ 真机 T1-T6
   （scripts/device-verify.mjs，diablo-100 全绿）。
+
+## v1.1.0 (2026-11-29) — 扁平模式（Registry / 两档角色）
+
+- 新增独立服务端 `rao registry`（src/registry/server.ts）：节点目录 +
+  route-goal/steer/cancel/status/attach 路由 + goal 台账（内存）+ 授权强制。
+  `rao mcp` 移除内嵌监听（breaking，节点设备改为拨入独立 Registry）。
+- 角色模型（用户拍板）：`execute`/`initiate` 两档正交能力位，配对时授予、
+  服务端权威校验、设备端纵深拒收；`initiate` 必须配对（Noise_IK 身份绑定）。
+- INITIATOR 侧：RegistryClient（拨出/重连/Noise_IK）+ RegistryTransport
+  （Transport 缝实现）+ 节点清单链路查询合并（devices_list）。
+- 台账路由：事件/回执/goal_status 按 goalId 路由回发起节点；
+  route-* 命令带 routeAckId 关联；STEER/CANCEL 仅发起者本人可操作。
+- 防环：goal 信封 provenance 链 + hopBudget（默认 2）+ CYCLE_DETECTED。
+- 修复：runtime .mjs shebang 在 vite-node(vm.Script) 下无法解析
+  （测试链 import 失败）——移除 shebang（部署用 `node rda.mjs`）；
+  RunStore.saveReport 改单调序列号命名（同毫秒并发保存丢失报告）。
+- 测试：144 用例（新增 registry 路由 E2E 9 例：角色/路由/台账/overlay）。

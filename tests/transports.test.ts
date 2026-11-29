@@ -1,7 +1,7 @@
 /**
  * Transport layer tests: LineStream framing, GoalChannelBase waiter
- * contract, DaemonChannelBase handshake/routing/ack-inject, MasterServer +
- * NodeTransport over a real dial-in node, MultiTransport routing,
+ * contract, DaemonChannelBase handshake/routing/ack-inject, daemon E2E,
+ * MultiTransport routing,
  * provision local hashes. End-to-end: Orchestrator -> TcpDaemonTransport
  * -> real rda_daemon.mjs child process.
  */
@@ -17,11 +17,7 @@ import { LineStream } from "../src/transports/lineStream.js";
 import { GoalChannelBase } from "../src/transports/channel.js";
 import { DaemonChannelBase } from "../src/transports/daemonChannel.js";
 import { TcpDaemonTransport } from "../src/transports/tcpDaemon.js";
-import {
-  MasterServer,
-  MultiTransport,
-  NodeTransport,
-} from "../src/master.js";
+import { MultiTransport } from "../src/registry/server.js";
 import { Orchestrator } from "../src/orchestrator.js";
 import { DeviceRegistry } from "../src/devices.js";
 import { localHashes, RDA_FILES, runtimeDir } from "../src/provision.js";
@@ -351,113 +347,7 @@ describe("E2E: orchestrator over TcpDaemonTransport to a real daemon", () => {
 // vitest import for waitFor in the E2E block
 import { vi } from "vitest";
 
-/* ---------------- MasterServer + NodeTransport ---------------- */
-
-describe("MasterServer + NodeTransport", () => {
-  let savedStateDir: string | undefined;
-  let nodeStateDir = "";
-  beforeAll(async () => {
-    savedStateDir = process.env.RAO_STATE_DIR;
-    nodeStateDir = await mkdtemp(join(tmpdir(), "rao-master-"));
-    process.env.RAO_STATE_DIR = nodeStateDir; // keep master-token/nodes.json out of ~/.rao
-  });
-  afterAll(async () => {
-    if (savedStateDir === undefined) delete process.env.RAO_STATE_DIR;
-    else process.env.RAO_STATE_DIR = savedStateDir;
-    await rm(nodeStateDir, { recursive: true, force: true }).catch(() => {});
-  });
-
-  it("node dials in, receives pushed goal, streams events + receipts", async () => {
-    const master = new MasterServer({ port: 0 });
-    const bound = await master.start(0);
-    expect(bound).toBeGreaterThan(0);
-    expect(master.enrollmentToken).toMatch(/^[0-9a-f]{40}$/);
-
-    // fake node: dial + register
-    const nodeSock = connect({ host: "127.0.0.1", port: bound });
-    const rl = createInterface({ input: nodeSock, terminal: false });
-    rl.on("error", () => {});
-    const nodeSent: any[] = [];
-    const send = (obj: unknown) => {
-      nodeSent.push(obj);
-      nodeSock.write(JSON.stringify(obj) + "\n");
-    };
-    const nodeLines: any[] = [];
-    rl.on("line", (raw) => {
-      const t = raw.trim();
-      if (!t) return;
-      try { nodeLines.push(JSON.parse(t)); } catch { /* ignore */ }
-    });
-    const registered = new Promise<void>((resolve) => {
-      const iv = setInterval(() => {
-        if (nodeLines.some((m) => m.type === "registered")) {
-          clearInterval(iv);
-          resolve();
-        }
-      }, 20);
-    });
-    send({ cmd: "register", nodeId: "node-1", token: master.enrollmentToken, capabilities: { user: "u", workspace: "/w" } });
-    await registered;
-    expect(master.nodeAlive("node-1")).toBe(true);
-    // registry feed sees the node
-    expect(master.registeredDevices()[0]).toMatchObject({
-      id: "node-1", transport: "node", source: "node",
-    });
-
-    // dispatch through NodeTransport
-    const nt = new NodeTransport(master);
-    const goal = {
-      protocol: "rao/1", goalId: "g-node", deviceId: "node-1",
-      objective: "x",
-      plan: { planner: "main-agent", steps: [{ id: "s1", type: "shell", command: "echo hi" }] },
-    } as any;
-    const chan = await nt.openSession("g-node", { id: "node-1" } as any, goal);
-    // node received the goal command
-    await new Promise((r) => setTimeout(r, 100));
-    expect(nodeLines.some((m) => (m as any).cmd === "goal")).toBe(true);
-    // node streams an event back
-    send({ type: "event", goalId: "g-node", event: ev0("started"), seq: 1 });
-    await new Promise((r) => setTimeout(r, 100));
-    expect(chan.events.length).toBe(1);
-    expect(chan.alive()).toBe(true);
-
-    // inject → receipt
-    const injectPromise = nt.steer({ id: "node-1" } as any, "g-node", { type: "cancel" });
-    await new Promise((r) => setTimeout(r, 100));
-    const inj = nodeLines.find((m) => (m as any).cmd === "inject" && (m as any).payload?.type === "cancel") as any;
-    expect(inj).toBeTruthy();
-    send({ type: "receipt", goalId: "g-node", ack: inj.ack, queued: "delivered" });
-    expect(await injectPromise).toBe(true);
-
-    // goal_status finishes the channel
-    send({ type: "goal_status", goalId: "g-node", status: "cancelled", exit: 4 });
-    await new Promise((r) => setTimeout(r, 100));
-    expect(await chan.waitExit(2000)).toBe(0);
-    expect(master.goalFinished("g-node")).toBe(true);
-    chan.close(); // detaches the goal from the master (ported semantics)
-    nodeSock.destroy();
-    master.stop();
-  }, 15000);
-
-  it("bad register token is rejected", async () => {
-    const master = new MasterServer({ port: 0 });
-    const bound = await master.start(0);
-    const nodeSock = connect({ host: "127.0.0.1", port: bound });
-    const rl = createInterface({ input: nodeSock, terminal: false });
-    rl.on("error", () => {});
-    const reply = await new Promise<any>((resolve) => {
-      rl.on("line", (raw) => {
-        try { resolve(JSON.parse(raw)); } catch { /* ignore */ }
-      });
-      nodeSock.write(JSON.stringify({ cmd: "register", nodeId: "x", token: "WRONG" }) + "\n");
-    });
-    expect(reply.type).toBe("error");
-    nodeSock.destroy();
-    master.stop();
-  }, 10000);
-});
-
-/* ---------------- MultiTransport routing ---------------- */
+/* ---------------- MultiTransport ---------------- */
 
 describe("MultiTransport", () => {
   class StubTransport {
@@ -473,7 +363,7 @@ describe("MultiTransport", () => {
     }
   }
 
-  it("routes node devices to NodeTransport, others to ssh", async () => {
+  it("routes node devices to the registry transport, others to ssh", async () => {
     const ssh = new StubTransport();
     const node = new StubTransport();
     const multi = new MultiTransport(ssh as any, node as any);

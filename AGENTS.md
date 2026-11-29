@@ -54,7 +54,16 @@
 - `retryable=true` 只代表"稍后重试可能成功"，**绝不自动重放非幂等变更**。
 - 稳定错误码（`src/protocol.ts` `ErrorCode`）不许改名；新错误必须入表。
 
-## 6. 安全边界
+## 6. 扁平模式命名（v1.1 冻结，不得另造）
+
+- **服务端 Registry**（`rao registry`，src/registry/server.ts）：注册/路由/
+  授权/goal 台账；明文可见但不持久化，不持有密码与私钥。
+- **角色位**：`execute`（可被控制）/ `initiate`（可派发），正交授予、
+  无隐含；`initiate` 必须来自配对（纯 token 注册只给 execute）。
+- **节点**：任何拨入 Registry 的机器（含人的本机）。禁止使用
+  "协调者/controller/主设备" 等旧称。
+
+## 7. 安全边界
 
 - **盲转发**（src/relay/server.ts）：只解析 join 行，其后字节原样转发；
   中继永远不解密、不缓存载荷。
@@ -64,7 +73,7 @@
 - **配对**（pair）：一次性 6 位码、5 分钟 TTL、nodeId 绑定；服务端只做
   密钥持有登记。密钥丢失后的恢复必须走**重新配对**，不存在"受限设备复活"。
 
-## 7. 测试纪律
+## 8. 测试纪律
 
 见 [docs/TEST-POLICY.md](docs/TEST-POLICY.md)。要点：
 

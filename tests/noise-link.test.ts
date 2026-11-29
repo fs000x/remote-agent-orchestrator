@@ -1,7 +1,7 @@
 /**
- * P4-a integration: Noise_IK over a real master link — node dials the
- * MasterServer with the secure register path; events/injects flow as
- * encrypted data frames; wrong identity and replays fail closed.
+ * Noise_IK link security tests (against RegistryServer):
+ * paired secure register + server-authoritative roles, unenrolled/impostor/
+ * replay/tamper all fail-closed. Routing E2E lives in registry.test.ts.
  */
 import { connect } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -9,10 +9,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { MasterServer } from "../src/master.js";
+import { RegistryServer } from "../src/registry/server.js";
 import {
-  NoiseError, initiatorHandshake, noiseSplit, x25519Generate,
-  x25519PublicFromPrivate,
+  initiatorHandshake, noiseSplit, x25519Generate,
 } from "../src/runtime/noise.mjs";
 
 let dir: string;
@@ -29,8 +28,48 @@ afterEach(async () => {
   });
 });
 
-/** scripted secure node: dial + noise register + frame helpers */
-function secureNode(
+/** admin: mint a one-time code granting roles */
+async function pairCreate(
+  port: number, adminToken: string, nodeId: string, roles: string[],
+): Promise<any> {
+  return new Promise((resolve) => {
+    const sock = connect({ host: "127.0.0.1", port });
+    const rl = createInterface({ input: sock, terminal: false });
+    rl.on("error", () => {});
+    rl.on("line", (raw) => {
+      try { resolve(JSON.parse(raw)); } catch { /* skip */ }
+    });
+    sock.on("connect", () => {
+      sock.write(JSON.stringify({
+        cmd: "pair-create", adminToken, nodeId, roles,
+      }) + "\n");
+    });
+    setTimeout(() => resolve(null), 3000);
+  });
+}
+
+/** device: consume the code, presenting its locally-generated pub */
+async function devicePair(
+  port: number, code: string, nodeId: string, pub: string,
+): Promise<any> {
+  return new Promise((resolve) => {
+    const sock = connect({ host: "127.0.0.1", port });
+    const rl = createInterface({ input: sock, terminal: false });
+    rl.on("error", () => {});
+    rl.on("line", (raw) => {
+      try { resolve(JSON.parse(raw)); } catch { /* skip */ }
+    });
+    sock.on("connect", () => {
+      sock.write(JSON.stringify({
+        cmd: "pair", code, nodeId, noisePub: pub,
+      }) + "\n");
+    });
+    setTimeout(() => resolve(null), 3000);
+  });
+}
+
+/** device: secure register (noise-ik-v1); returns reply + frame senders */
+function secureRegister(
   port: number,
   nodeId: string,
   token: string,
@@ -39,15 +78,13 @@ function secureNode(
 ) {
   const init = initiatorHandshake(
     keypair, masterPub, `rao-node-link|v1|${nodeId}`,
-    Buffer.from(JSON.stringify({ user: "u", workspace: "/w" })),
+    Buffer.from(JSON.stringify({ user: "u" })),
   );
   const sock = connect({ host: "127.0.0.1", port });
   const lines: any[] = [];
   let session: ReturnType<typeof noiseSplit> | null = null;
-  let handshakeDone: ((ok: boolean, err?: string) => void) | null = null;
-  const handshake = new Promise<boolean>((resolve) => {
-    handshakeDone = (ok) => resolve(ok);
-  });
+  let done: ((ok: boolean) => void) | null = null;
+  const handshake = new Promise<boolean>((resolve) => { done = resolve; });
   const rl = createInterface({ input: sock, terminal: false });
   rl.on("error", () => {});
   rl.on("line", (raw) => {
@@ -59,10 +96,10 @@ function secureNode(
       try {
         const res = init.finish(m);
         session = res.session;
-        lines.push(m);
-        handshakeDone?.(true);
-      } catch (err) {
-        handshakeDone?.(false, (err as Error).message);
+        lines.push(m); // capture the registered reply (roles etc.)
+        done?.(true);
+      } catch {
+        done?.(false);
       }
       return;
     }
@@ -72,171 +109,118 @@ function secureNode(
       } catch { /* dropped */ }
       return;
     }
-    if (!session && m.type === "error" && handshakeDone) {
-      const done = handshakeDone;
-      handshakeDone = null;
-      done(false);
+    if (m.type === "error" && done) {
+      const d = done;
+      done = null;
+      d(false);
     }
     lines.push(m);
   });
   const raw = (obj: unknown) => sock.write(JSON.stringify(obj) + "\n");
   raw({
-    cmd: "register", nodeId, token, sec: "noise-ik-v1",
+    cmd: "register", nodeId, token, roles: ["execute"], sec: "noise-ik-v1",
     ...init.frame,
   });
   return {
-    handshake,
-    lines,
-    send: (obj: unknown) => {
-      if (session) raw(session.send(obj));
-      else raw(obj);
-    },
-    raw,
-    destroy: () => sock.destroy(),
+    handshake, lines, raw, destroy: () => sock.destroy(),
   };
 }
 
-function ev(kind: string, goalId: string): Record<string, unknown> {
-  return { protocol: "rao/1", kind: kind as never, goalId, ts: Date.now(), data: {} };
-}
-
-describe("master link with Noise_IK (secure register)", () => {
-  it("handshake → encrypted events → encrypted master commands", async () => {
+describe("Noise_IK link security (RegistryServer)", () => {
+  it("paired node registers securely; roles are server-authoritative", async () => {
     const masterStatic = x25519Generate();
-    const nodeStatic = x25519Generate();
-    const master = new MasterServer({
-      port: 0,
-      noiseStatic: masterStatic,
-      noiseNodeKeys: new Map([["node-1", nodeStatic.pub]]),
-    });
-    const port = await master.start(0);
+    const server = new RegistryServer({ port: 0, noiseStatic: masterStatic });
+    const port = await server.start(0);
+    const deviceKey = x25519Generate();
+    const pc = await pairCreate(port, server.enrollmentToken, "node-1", ["execute"]);
+    const paired = await devicePair(port, pc.code, "node-1", deviceKey.pub.toString("base64"));
+    expect(paired.type).toBe("paired");
+    expect(paired.roles).toEqual(["execute"]);
 
-    const node = secureNode(port, "node-1", master.enrollmentToken, nodeStatic, masterStatic.pub);
-    const ok = await node.handshake;
-    if (!ok) console.error("NODE LINES:", JSON.stringify(node.lines));
-    expect(ok).toBe(true);
-    expect(master.nodeAlive("node-1")).toBe(true);
-    // the master decrypted the capabilities payload
-    expect(master.registeredDevices()[0]?.user).toBe("u");
-
-    // channel + encrypted event flow (node → master)
-    const ch = master.getNodeChannel("node-1", "g-n");
-    node.send({ type: "event", goalId: "g-n", event: ev("started", "g-n"), seq: 1 });
-    await new Promise((r) => setTimeout(r, 150));
-    expect(ch.events.length).toBe(1);
-
-    // master → node command arrives as an encrypted frame
-    ch.sendGoal({ goalId: "g-n" } as never);
-    await new Promise((r) => setTimeout(r, 150));
-    const goalCmd = node.lines.find((m) => m.cmd === "goal");
-    expect(goalCmd).toBeTruthy();
-    expect(goalCmd.goal.goalId).toBe("g-n");
-
-    // inject → encrypted receipt
-    const injectPromise = master.inject("node-1", "g-n", { type: "cancel" });
-    await new Promise((r) => setTimeout(r, 150));
-    const inj = node.lines.find((m) => m.cmd === "inject") as any;
-    expect(inj).toBeTruthy();
-    node.send({ type: "receipt", goalId: "g-n", ack: inj.ack, queued: "delivered" });
-    expect(await injectPromise).toBe(true);
-
+    const node = secureRegister(port, "node-1", server.enrollmentToken, deviceKey, masterStatic.pub);
+    expect(await node.handshake).toBe(true);
+    const reg = node.lines.find((m) => m.type === "registered");
+    expect(reg?.roles).toEqual(["execute"]);
+    expect(server.nodeAlive("node-1")).toBe(true);
+    expect(server.nodeRoles("node-1")).toEqual(["execute"]);
     node.destroy();
-    master.stop();
+    server.stop();
   }, 15000);
 
-  it("node with an unenrolled static key fails closed", async () => {
+  it("secure register without a paired identity fails closed", async () => {
     const masterStatic = x25519Generate();
-    const impostor = x25519Generate();
-    const master = new MasterServer({
-      port: 0,
-      noiseStatic: masterStatic,
-      noiseNodeKeys: new Map([["node-1", x25519Generate().pub]]), // different key
-    });
-    const port = await master.start(0);
-    const node = secureNode(port, "node-1", master.enrollmentToken, impostor, masterStatic.pub);
-    const ok = await node.handshake;
-    expect(ok).toBe(false); // identity mismatch → handshake rejected
-    expect(master.nodeAlive("node-1")).toBe(false);
+    const server = new RegistryServer({ port: 0, noiseStatic: masterStatic });
+    const port = await server.start(0);
+    const node = secureRegister(
+      port, "node-1", server.enrollmentToken,
+      x25519Generate(), masterStatic.pub);
+    expect(await node.handshake).toBe(false);
+    expect(server.nodeAlive("node-1")).toBe(false);
     node.destroy();
-    master.stop();
+    server.stop();
+  }, 15000);
+
+  it("impostor static key (enrollment holds a different pub) fails closed", async () => {
+    const masterStatic = x25519Generate();
+    const server = new RegistryServer({ port: 0, noiseStatic: masterStatic });
+    const port = await server.start(0);
+    const pc = await pairCreate(port, server.enrollmentToken, "node-1", ["execute"]);
+    await devicePair(port, pc.code, "node-1", x25519Generate().pub.toString("base64"));
+    const impostor = x25519Generate();
+    const node = secureRegister(port, "node-1", server.enrollmentToken, impostor, masterStatic.pub);
+    expect(await node.handshake).toBe(false);
+    expect(server.nodeAlive("node-1")).toBe(false);
+    node.destroy();
+    server.stop();
   }, 15000);
 
   it("replaying a captured ik1 (same ephemeral) fails closed", async () => {
     const masterStatic = x25519Generate();
-    const nodeStatic = x25519Generate();
-    const master = new MasterServer({
-      port: 0,
-      noiseStatic: masterStatic,
-      noiseNodeKeys: new Map([["node-1", nodeStatic.pub]]),
-    });
-    const port = await master.start(0);
+    const server = new RegistryServer({ port: 0, noiseStatic: masterStatic });
+    const port = await server.start(0);
+    const deviceKey = x25519Generate();
+    const pc = await pairCreate(port, server.enrollmentToken, "node-1", ["execute"]);
+    await devicePair(port, pc.code, "node-1", deviceKey.pub.toString("base64"));
     const init = initiatorHandshake(
-      nodeStatic, masterStatic.pub, "rao-node-link|v1|node-1",
-      Buffer.from("{}"),
-    );
+      deviceKey, masterStatic.pub, "rao-node-link|v1|node-1", Buffer.from("{}"));
     const frame = {
-      cmd: "register", nodeId: "node-1", token: master.enrollmentToken,
-      sec: "noise-ik-v1", ...init.frame,
+      cmd: "register", nodeId: "node-1", token: server.enrollmentToken,
+      roles: ["execute"], sec: "noise-ik-v1", ...init.frame,
     };
-    // first connection: consumed
-    const sock1 = connect({ host: "127.0.0.1", port });
-    sock1.write(JSON.stringify(frame) + "\n");
+    // first connection consumes it
+    const s1 = connect({ host: "127.0.0.1", port });
+    s1.write(JSON.stringify(frame) + "\n");
     await new Promise((r) => setTimeout(r, 200));
-    sock1.destroy();
-    // replay the exact same ik1 → ephemeral reuse → rejected
+    s1.destroy();
+    // replay → ephemeral reuse → rejected
     const reply = await new Promise<any>((resolve) => {
-      const sock2 = connect({ host: "127.0.0.1", port });
-      const rl = createInterface({ input: sock2, terminal: false });
+      const s2 = connect({ host: "127.0.0.1", port });
+      const rl = createInterface({ input: s2, terminal: false });
       rl.on("error", () => {});
       rl.on("line", (raw) => {
-        try { resolve(JSON.parse(raw)); } catch { /* ignore */ }
+        try { resolve(JSON.parse(raw)); } catch { /* skip */ }
       });
-      sock2.write(JSON.stringify(frame) + "\n");
+      s2.write(JSON.stringify(frame) + "\n");
       setTimeout(() => resolve(null), 3000);
     });
     expect(reply?.type).toBe("error");
-    master.stop();
+    server.stop();
   }, 15000);
 
-  it("nodes without an enrolled noise key cannot use the secure path", async () => {
+  it("tampered data frame kills the link (fail-closed)", async () => {
     const masterStatic = x25519Generate();
-    const nodeStatic = x25519Generate();
-    const master = new MasterServer({
-      port: 0,
-      noiseStatic: masterStatic,
-      noiseNodeKeys: new Map(), // nothing enrolled
-    });
-    const port = await master.start(0);
-    const node = secureNode(port, "node-1", master.enrollmentToken, nodeStatic, masterStatic.pub);
-    const ok = await node.handshake;
-    expect(ok).toBe(false);
-    node.destroy();
-    master.stop();
-  }, 15000);
-
-  it("data-frame tamper kills the link (fail-closed)", async () => {
-    const masterStatic = x25519Generate();
-    const nodeStatic = x25519Generate();
-    const master = new MasterServer({
-      port: 0,
-      noiseStatic: masterStatic,
-      noiseNodeKeys: new Map([["node-1", nodeStatic.pub]]),
-    });
-    const port = await master.start(0);
-    const node = secureNode(port, "node-1", master.enrollmentToken, nodeStatic, masterStatic.pub);
+    const server = new RegistryServer({ port: 0, noiseStatic: masterStatic });
+    const port = await server.start(0);
+    const deviceKey = x25519Generate();
+    const pc = await pairCreate(port, server.enrollmentToken, "node-1", ["execute"]);
+    await devicePair(port, pc.code, "node-1", deviceKey.pub.toString("base64"));
+    const node = secureRegister(port, "node-1", server.enrollmentToken, deviceKey, masterStatic.pub);
     expect(await node.handshake).toBe(true);
-    // send a corrupted data frame — the master drops the link
-    const f1 = (node as unknown as { _session?: unknown })._session;
-    void f1;
-    // craft a tampered frame with the node's real first counter (n=0)
-    const tampered = { t: "d", n: 0, ct: Buffer.alloc(40, 1).toString("base64") };
-    node.raw(tampered);
+    // a corrupted data frame on the encrypted link → server drops it
+    node.raw({ t: "d", n: 0, ct: Buffer.alloc(40, 1).toString("base64") });
     await new Promise((r) => setTimeout(r, 200));
-    expect(master.nodeAlive("node-1")).toBe(false); // link destroyed
+    expect(server.nodeAlive("node-1")).toBe(false);
     node.destroy();
-    master.stop();
+    server.stop();
   }, 15000);
 });
-
-void NoiseError;
-void x25519PublicFromPrivate;

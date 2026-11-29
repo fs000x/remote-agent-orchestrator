@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * RDA daemon — persistent goal engine host on a device. Node >= 18, ZERO
  * dependencies (deployed verbatim alongside rda.mjs + protocol.mjs).
@@ -346,6 +345,9 @@ function serveState(state, port) {
  * v0.10 node mode: outbound link to the rao master
  * ------------------------------------------------------------------ */
 async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey = null) {
+  // 节点自身角色位：配对登记授予（node-key.json），服务端权威校验
+  let myRoles = Array.isArray(noiseKey?.roles) && noiseKey.roles.length
+    ? noiseKey.roles : ["execute"];
   let backoff = 500;
   for (;;) {
     try {
@@ -568,11 +570,13 @@ export async function cmdServe(port, { master, nodeToken } = {}) {
     const mport = Number(master.slice(idx + 1)) || 9700;
     // optional E2EE: <state-dir>/node-key.json {priv,pub,masterPub} (base64)
     let noiseKey = null;
+    let linkedNodeId = hostname();
     try {
       noiseKey = JSON.parse(readFileSync(join(RAO_DIR, "node-key.json"), "utf8"));
-      log("noise-ik enabled (node-key.json found)");
+      if (noiseKey.nodeId) linkedNodeId = String(noiseKey.nodeId);
+      log(`noise-ik enabled (node-key.json found, nodeId=${linkedNodeId})`);
     } catch { /* plain link */ }
-    masterLinkLoop(state, host, mport, nodeToken, hostname(), noiseKey).catch(() => {});
+    masterLinkLoop(state, host, mport, nodeToken, linkedNodeId, noiseKey).catch(() => {});
   }
   log(`serving on 127.0.0.1:${port}`);
   const cleanup = () => {

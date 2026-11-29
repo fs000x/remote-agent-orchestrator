@@ -24,7 +24,7 @@ export interface DeviceRecord {
   rdaDir?: string;
   maxConcurrentGoals?: number;
   transport?: "ssh" | "node";
-  source?: "local" | "node" | "zcode";
+  source?: "local" | "node" | "registry" | "zcode";
   auth?: { type: "password"; password: string };
   zcodeProfileId?: string;
   online?: boolean;
@@ -35,7 +35,12 @@ export interface RaoSettings {
   transportMode?: "auto" | "spawn" | "daemon";
   rdaDir?: string;
   runsDir?: string;
+  /** deprecated since v1.1: registry is standalone (rao registry) */
   masterPort?: number;
+  /** flat mode: registry endpoint "host:port" (absent = SSH-only, no registry) */
+  registry?: string;
+  /** registry admin/enroll token override (default: ~/.rao/master-token) */
+  registryToken?: string;
 }
 
 const DEFAULTS = {
@@ -50,10 +55,17 @@ export class DeviceRegistry {
   settings: RaoSettings = {};
   private readonly lock = new Set<Promise<void>>();
   path: string;
+  private mergeNodesEnabled = true;
+  /** registry-node overlay (flat mode): applied after every reload */
+  private readonly registryOverlay = new Map<string, DeviceRecord>();
 
-  constructor(configPath?: string) {
+  constructor(
+    configPath?: string,
+    opts?: { mergeNodes?: boolean },
+  ) {
     this.path =
       configPath ?? join(process.cwd(), "config", "devices.json");
+    this.mergeNodesEnabled = opts?.mergeNodes ?? true;
   }
 
   async reload(): Promise<void> {
@@ -79,7 +91,10 @@ export class DeviceRegistry {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
         // fresh clone: tolerate missing devices.json (rao devices add creates it)
       }
-      this.mergeRegisteredNodes();
+      if (this.mergeNodesEnabled) this.mergeRegisteredNodes();
+      for (const [nid, rec] of this.registryOverlay) {
+        if (!this.devices.has(nid)) this.devices.set(nid, rec);
+      }
     })();
     this.lock.add(run);
     try {
@@ -123,6 +138,18 @@ export class DeviceRegistry {
             ? caps.maxConcurrentGoals
             : DEFAULTS.maxConcurrentGoals,
       });
+    }
+  }
+
+  /** flat mode: registry nodes pushed by the rao mcp registry client.
+   *  Local devices.json entries still win on id collision. */
+  setRegistryNodes(records: DeviceRecord[]): void {
+    this.registryOverlay.clear();
+    for (const rec of records) {
+      if (rec?.id) this.registryOverlay.set(rec.id, rec);
+    }
+    for (const [nid, rec] of this.registryOverlay) {
+      if (!this.devices.has(nid)) this.devices.set(nid, rec);
     }
   }
 

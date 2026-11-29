@@ -5,10 +5,10 @@
 可审计。产品定位与边界见 [docs/PRODUCT.md](docs/PRODUCT.md)；
 从零部署到真机跑通见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
-- 当前版本：**1.0.0**（`src/version.ts` 为唯一版本来源；Python 实现已归档于
+- 当前版本：**1.1.0**（`src/version.ts` 为唯一版本来源；Python 实现已归档于
   `legacy/python-v0.11.1` 分支/tag，本仓库为 **Node.js / TypeScript 重写版**）
-- 测试：**137 个用例**（单元 / 编排 / 运行时进程 / 传输栈 / Noise_IK / 配对 /
-  盲转发）+ 真机 T1-T6（`scripts/device-verify.mjs`）
+- 测试：**144 个用例**（单元 / 编排 / 运行时进程 / 传输栈 / Noise_IK / 配对 /
+  Registry 路由）+ 真机 T1-T6 + T7（`scripts/device-verify.mjs`）
 - 许可：MIT
 - 仓库不变量（agents & contributors 必读）：[AGENTS.md](AGENTS.md)
 
@@ -57,7 +57,8 @@ rao doctor              # 诊断：Agent / 设备 / 远端能力（RDA、claude�
 | SSH（默认） | 每条 goal 一条 SSH 连接：spawn（`node rda.mjs run-goal`）或 daemon（`client-bridge` ↔ 常驻 daemon），`transportMode` 可配 |
 | provision | 运行时 `.mjs` 哈希比对自动补部署 + codeHash 变更重启 daemon（单实例保证） |
 | 控制面 | steer/cancel 走 inject-one（全新 SSH 连接注入，回执 delivered/pending/dropped） |
-| 节点模式 | 设备主动拨入 master:9700（NAT/防火墙场景）；可选 **Noise_IK E2EE**（`rao pair` 配对登记设备公钥，prologue 绑定 nodeId，重放/篡改 fail-closed） |
+| Registry（扁平模式） | `rao registry` 独立服务端：INITIATOR 与 EXECUTOR 全部拨入注册；INITIATOR 的派发经 `route-goal` 路由到任意 EXECUTOR，事件按 goal 台账路由回发起节点；两档**正交角色位**（`execute`/`initiate`，配对授予，initiate 必须配对） |
+| 节点链路加密 | 可选 **Noise_IK E2EE**（`rao pair` 一次性码登记设备公钥，prologue 绑定 nodeId，重放/篡改 fail-closed） |
 | 盲转发 relay | `rao-relay`：join 后字节原样转发、永不解密（中继部署在公网时两端仍端到端加密） |
 
 ## 配置
@@ -93,7 +94,7 @@ src/
   cli.ts                     rao CLI（setup/devices/doctor/run/pair/uninstall/mcp）
   mcp/server.ts              9 个 MCP 工具 + operationId 账本 + master 监听
   orchestrator.ts            GoalRun 生命周期 / 槽位 / 预算 / RunStore / DAG / 报告
-  master.ts                  节点模式主控（注册/配对端点/Noise_IK/goal 路由）
+  registry/                  扁平模式：server.ts（注册/路由/台账/配对）+ client.ts（INITIATOR 拨出客户端 + RegistryTransport）
   transports/                ssh(spawn) / sshDaemon(bridge) / tcpDaemon / lineStream / channel
   provision.ts               远端运行时哈希比对 + 自动补部署
   devices.ts                 设备注册表（devices.json + 节点自动并入）

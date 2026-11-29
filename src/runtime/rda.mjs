@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * RDA — Remote Device Agent (goal execution engine, v1). Node >= 18.
  *

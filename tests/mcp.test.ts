@@ -176,10 +176,16 @@ describe("DAG scheduling", () => {
     expect(byKey.d.state).toBe("done");
     // every node got a real dispatched goal
     for (const n of Object.values(byKey)) expect(n.goalId).toBeTruthy();
-    // dag snapshot persisted
+    // dag snapshot persisted (async save lands just after terminal states)
     const { readFile, readdir } = await import("node:fs/promises");
-    const files = await readdir(join(dir, "runs"));
-    const dagFile = files.find((f) => f.startsWith(`dag-${dag.dagId}`));
+    let dagFile: string | undefined;
+    const persistDeadline = Date.now() + 3000;
+    while (Date.now() < persistDeadline) {
+      const files = await readdir(join(dir, "runs"));
+      dagFile = files.find((f) => f.startsWith(`dag-${dag.dagId}`));
+      if (dagFile) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
     expect(dagFile).toBeTruthy();
     const saved = JSON.parse(await readFile(join(dir, "runs", dagFile!), "utf8"));
     expect(saved.policy).toBe("success");

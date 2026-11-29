@@ -78,6 +78,12 @@ export const ErrorCode = {
   AgentBusy: "AGENT_BUSY",
   AgentUnavailable: "AGENT_UNAVAILABLE",
   RpcTimeout: "RPC_TIMEOUT",
+  // registry routing (flat mode, v1.1)
+  RoleDenied: "ROLE_DENIED",
+  TargetNotExecutor: "TARGET_NOT_EXECUTOR",
+  NodeOffline: "NODE_OFFLINE",
+  CycleDetected: "CYCLE_DETECTED",
+  HopBudgetExceeded: "HOP_BUDGET_EXCEEDED",
   InternalError: "INTERNAL_ERROR",
 } as const;
 export type ErrorCodeValue = (typeof ErrorCode)[keyof typeof ErrorCode];

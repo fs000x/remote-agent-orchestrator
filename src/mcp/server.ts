@@ -1,11 +1,16 @@
 /**
- * rao-mcp: MCP server exposing the 9 orchestration tools.
+ * rao-mcp: MCP server exposing the 9 orchestration tools (INITIATOR 职能).
  *
  * Launch: `rao mcp` (stdio transport; the host agent spawns it per MCP
  * config). Settings come from devices.json top-level "settings":
  *   {"settings": {"transportMode": "auto|daemon|spawn",
  *                 "rdaDir": "/path/on/remote", "runsDir": "runs",
- *                 "masterPort": 9700}}
+ *                 "registry": "host:port",          // 扁平模式（可选）
+ *                 "registryToken": "..."}}           // 缺省读 ~/.rao/master-token
+ *
+ * 本进程不再内嵌任何监听（v1.1 breaking）：Registry 是独立组件（`rao
+ * registry`）。配置了 settings.registry 时，本机作为 INITIATOR 节点拨出，
+ * Registry 节点经 RegistryTransport 派发；SSH 设备照旧直连。
  *
  * P1 borrow (ds-harness-remote): every MUTATING tool requires an
  * `operationId`. Same key + same params -> same receipt; same key + changed
@@ -13,6 +18,9 @@
  * process resets (`unknown` receipt is NOT proof of absence — verify via
  * remote_status/remote_collect instead of retrying with a fresh key).
  */
+import { hostname } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -21,10 +29,24 @@ import { Orchestrator, RunStore } from "../orchestrator.js";
 import { ErrorCode, PROTOCOL_VERSION, RaoError } from "../protocol.js";
 import { SshTransport } from "../transports/ssh.js";
 import { SshDaemonTransport } from "../transports/sshDaemon.js";
-import { MultiTransport, NodeTransport, startMaster, MasterServer } from "../master.js";
+import { MultiTransport, RegistryTransport } from "../registry/server.js";
+import { RegistryClient, type RegistryNodeInfo } from "../registry/client.js";
+import { registryTokenPath } from "../registry/server.js";
 import { globalLedger } from "../ledger.js";
 import { RAO_VERSION } from "../version.js";
+import type { DeviceRecord } from "../devices.js";
 import type { Transport } from "../orchestrator.js";
+
+function registryEndpointOf(configPath?: string): string | null {
+  try {
+    const raw = JSON.parse(readFileSync(
+      configPath ?? join(process.cwd(), "config", "devices.json"), "utf8"));
+    const ep = (raw.settings ?? {}).registry;
+    return typeof ep === "string" && ep.trim() ? ep.trim() : null;
+  } catch {
+    return null;
+  }
+}
 
 function jsonOk(payload: unknown): { content: Array<{ type: "text"; text: string }> } {
   return { content: [{ type: "text", text: JSON.stringify(payload, null, 1) }] };
@@ -38,37 +60,95 @@ function jsonErr(err: unknown): { content: Array<{ type: "text"; text: string }>
   return { content: [{ type: "text", text: JSON.stringify(payload, null, 1) }] };
 }
 
+/** registry 节点清单 → DeviceRecord（合并进设备目录） */
+export function registryNodeToRecord(info: RegistryNodeInfo): DeviceRecord {
+  const caps = (info.capabilities ?? {}) as Record<string, unknown>;
+  const roles = info.roles ?? [];
+  return {
+    id: info.nodeId,
+    host: (caps.host as string) ?? info.peer,
+    port: null,
+    user: caps.user as string | undefined,
+    workspace: caps.workspace as string | undefined,
+    transport: "node",
+    source: "registry",
+    maxConcurrentGoals:
+      (caps.maxConcurrentGoals as number | undefined) ?? 2,
+    online: info.online,
+    execution: {
+      executor: roles.includes("execute"),
+      initiator: roles.includes("initiate"),
+      is_agent: false,
+    },
+  };
+}
+
 export interface RaoServerOptions {
   configPath?: string;
-  /** test seam: skip the master listener */
-  noMaster?: boolean;
   /** test seam: inject a transport (skips SSH probing entirely) */
   transport?: Transport;
+}
+
+export interface RegistryWiring {
+  client: RegistryClient;
+  transport: RegistryTransport;
 }
 
 export async function buildRaoServer(opts: RaoServerOptions = {}): Promise<{
   server: McpServer;
   registry: DeviceRegistry;
   orch: Orchestrator;
-  master: MasterServer | null;
+  registryWiring: RegistryWiring | null;
   transport: Transport;
 }> {
-  const registry = new DeviceRegistry(opts.configPath);
+  const registry = new DeviceRegistry(opts.configPath, {
+    // 扁平模式下节点清单一律走链路查询，禁用 legacy 本地 nodes.json 合并
+    mergeNodes: !registryEndpointOf(opts.configPath),
+  });
   await registry.reload();
 
-  /* -- master listener (node mode; nodes dial INTO it) -------------------- */
-  let master: MasterServer | null = null;
-  if (!opts.noMaster && process.env.RAO_MASTER !== "0") {
-    try {
-      master = await startMaster(
-        registry.settings.masterPort ?? 9700,
-        registry,
-      );
-    } catch (err) {
-      // port busy → node mode unavailable; SSH transports keep working
-      console.error(`[rao-mcp] master listener unavailable: ${String(err)}`);
-      master = null;
+  /* -- registry wiring (flat mode; optional) ------------------------------ */
+  let registryWiring: RegistryWiring | null = null;
+  const endpoint = registryEndpointOf(opts.configPath);
+  if (endpoint) {
+    const settings = registry.settings ?? {};
+    let token = settings.registryToken ?? "";
+    if (!token) {
+      try { token = readFileSync(registryTokenPath(), "utf8").trim(); } catch { /* none */ }
     }
+    // 本机配对身份（node-key.json，由 rda_daemon.mjs pair 写入）
+    let noiseKey: { priv: string; pub: string; masterPub: string; roles?: string[] } | null = null;
+    try {
+      const nk = JSON.parse(readFileSync(
+        process.env.RAO_STATE_DIR
+          ? `${process.env.RAO_STATE_DIR}/node-key.json`
+          : `${process.env.HOME ?? process.env.USERPROFILE}/.rao/node-key.json`,
+        "utf8")) as { priv: string; pub: string; masterPub: string; roles?: string[] };
+      if (nk.priv && nk.pub && nk.masterPub) noiseKey = nk;
+    } catch { /* plain link (execute-only device paths unaffected) */ }
+    const selfId = hostname();
+    const client = new RegistryClient({
+      endpoint,
+      nodeId: selfId,
+      token,
+      noiseKey,
+    });
+    client.start();
+    registryWiring = { client, transport: new RegistryTransport(client) };
+    // seed the node directory (best-effort; refreshed on devices_list)
+    void (async () => {
+      for (let i = 0; i < 20 && existsSync; i++) {
+        try {
+          const nodes = await client.listNodes(2000);
+          registry.setRegistryNodes(
+            nodes
+              .filter((n) => n.nodeId !== selfId)
+              .map(registryNodeToRecord));
+          if (nodes.length) return;
+        } catch { /* link down; retry */ }
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    })();
   }
 
   /* -- transport selection (spawn | daemon | auto) ------------------------- */
@@ -76,9 +156,10 @@ export async function buildRaoServer(opts: RaoServerOptions = {}): Promise<{
     const settings = registry.settings ?? {};
     const rdaDir = settings.rdaDir ?? "$HOME/.rao/runtime";
     const mode = settings.transportMode ?? "auto";
-    const nodeT = master ? new NodeTransport(master) : null;
     const wrap = (sshT: Transport): Transport =>
-      master ? new MultiTransport(sshT, nodeT) : sshT;
+      registryWiring
+        ? new MultiTransport(sshT, registryWiring.transport)
+        : sshT;
     if (mode === "spawn") {
       return wrap(new SshTransport(rdaDir));
     }
@@ -106,6 +187,22 @@ export async function buildRaoServer(opts: RaoServerOptions = {}): Promise<{
     transport,
     runsDir: registry.settings.runsDir,
   });
+
+  /** devices_list 的节点清单（链路查询 + 同步 overlay），registry 未配置时为 null */
+  const refreshRegistryNodes = async (): Promise<DeviceRecord[] | null> => {
+    if (!registryWiring) return null;
+    try {
+      const nodes = await registryWiring.client.listNodes(4000);
+      const selfId = hostname();
+      const records = nodes
+        .filter((n) => n.nodeId !== selfId)
+        .map(registryNodeToRecord);
+      registry.setRegistryNodes(records);
+      return records;
+    } catch {
+      return null;
+    }
+  };
 
   /* -- MCP tools ----------------------------------------------------------- */
   const server = new McpServer({
@@ -427,7 +524,7 @@ export async function buildRaoServer(opts: RaoServerOptions = {}): Promise<{
     },
   );
 
-  return { server, registry, orch, master, transport };
+  return { server, registry, orch, registryWiring, transport };
 }
 
 export async function startMcp(opts: RaoServerOptions = {}): Promise<void> {

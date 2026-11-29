@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 /**
- * rao CLI: setup / devices / doctor / uninstall / run / mcp (v0.5 port).
+ * rao CLI: setup / devices / doctor / uninstall / run / pair / registry / mcp.
  */
+import { connect } from "node:net";
 import { createInterface } from "node:readline";
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { DeviceRegistry } from "./devices.js";
 import { Orchestrator } from "./orchestrator.js";
@@ -14,6 +16,7 @@ import {
 } from "./agents.js";
 import { remoteHashes } from "./provision.js";
 import { startMcp } from "./mcp/server.js";
+import { RegistryServer, registryTokenPath } from "./registry/server.js";
 import { RAO_VERSION } from "./version.js";
 import { Command } from "commander";
 
@@ -25,6 +28,11 @@ function runsDir(): string {
 function defaultRdaDir(): string {
   const reg = new DeviceRegistry();
   return reg.settings.rdaDir ?? "$HOME/.rao/runtime";
+}
+
+function registryEndpoint(): string {
+  const reg = new DeviceRegistry();
+  return reg.settings.registry ?? "127.0.0.1:9700";
 }
 
 /* ------------------------------------------------------------------ *
@@ -234,6 +242,86 @@ async function cmdRun(device: string, command: string, timeoutMs: number): Promi
 }
 
 /* ------------------------------------------------------------------ *
+ * registry (standalone 服务端) + pair (一次性配对码)
+ * ------------------------------------------------------------------ */
+async function cmdRegistryRun(port: number): Promise<number> {
+  // Noise 静态密钥：首次启动自动生成并持久化（配对后链路 E2EE 用）
+  const stateDir = process.env.RAO_STATE_DIR ?? join(homedir(), ".rao");
+  const keyPath = join(stateDir, "registry-noise.json");
+  let noiseStatic: { priv: string; pub: string };
+  try {
+    noiseStatic = JSON.parse(readFileSync(keyPath, "utf8")) as { priv: string; pub: string };
+  } catch {
+    const { x25519Generate } = await import("./runtime/noise.mjs");
+    const kp = x25519Generate();
+    noiseStatic = {
+      priv: kp.priv.toString("base64"),
+      pub: kp.pub.toString("base64"),
+    };
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(keyPath, JSON.stringify(noiseStatic, null, 2));
+  }
+  const server = new RegistryServer({
+    port,
+    noiseStatic: {
+      priv: Buffer.from(noiseStatic.priv, "base64"),
+      pub: Buffer.from(noiseStatic.pub, "base64"),
+    },
+  });
+  const bound = await server.start(port);
+  process.stdout.write(
+    `rao registry listening on 0.0.0.0:${bound}\n` +
+    `  token: ${server.enrollmentToken}  (${registryTokenPath()})\n` +
+    `  noise: ${keyPath}\n`);
+  const iv = setInterval(() => { /* keep alive */ }, 60_000);
+  iv.unref?.();
+  process.on("SIGTERM", () => { server.stop(); process.exit(0); });
+  process.on("SIGINT", () => { server.stop(); process.exit(0); });
+  await new Promise<{ __keepAlive: true }>(() => new Promise(() => { /* never */ }));
+  return 0;
+}
+
+function dialOneShot(port: number, msg: Record<string, unknown>): Promise<any> {
+  const { connect } = require("node:net") as typeof import("node:net");
+  return new Promise((resolve) => {
+    const sock = connect({ host: "127.0.0.1", port });
+    const guard = setTimeout(
+      () => resolve({ type: "error", message: "registry unreachable" }), 5000);
+    const rl = createInterface({ input: sock, terminal: false });
+    rl.on("error", () => { /* handled via guard */ });
+    rl.on("line", (raw) => {
+      clearTimeout(guard);
+      try { resolve(JSON.parse(raw)); } catch { /* skip */ }
+    });
+    sock.on("connect", () => {
+      sock.write(JSON.stringify(msg) + "\n");
+    });
+  });
+}
+
+async function cmdPair(
+  nodeId: string, rolesCsv: string, endpoint: string,
+): Promise<number> {
+  const roles = rolesCsv.split(",").map((s) => s.trim()).filter(Boolean);
+  let adminToken = "";
+  try { adminToken = readFileSync(registryTokenPath(), "utf8").trim(); } catch { /* none */ }
+  const [host, portStr] = endpoint.split(":");
+  const port = Number(portStr) || 9700;
+  const reply = await dialOneShot(port, {
+    cmd: "pair-create", adminToken, nodeId, roles,
+  });
+  if (reply?.type !== "pair-code") {
+    process.stdout.write(`配对失败: ${JSON.stringify(reply)}\n`);
+    return 1;
+  }
+  process.stdout.write(
+    `配对码: ${reply.code}  (nodeId=${reply.nodeId}, roles=${JSON.stringify(reply.roles)}, 5 分钟内有效)\n` +
+    `在设备上执行:\n` +
+    `  node rda_daemon.mjs pair --master ${endpoint} --node-id ${reply.nodeId} --code ${reply.code}\n`);
+  return 0;
+}
+
+/* ------------------------------------------------------------------ *
  * main
  * ------------------------------------------------------------------ */
 function parseNum(v: string): number {
@@ -305,8 +393,27 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     });
 
   program
+    .command("registry")
+    .description("启动注册路由服务端（扁平模式；LAN 场景可架在发起节点本机）")
+    .option("--port <n>", "监听端口", parseNum, 9700)
+    .action(async (opts: { port: number }) => {
+      process.exitCode = await cmdRegistryRun(opts.port);
+    });
+
+  program
+    .command("pair")
+    .description("生成设备配对一次性码（在设备上执行 rda_daemon.mjs pair 完成配对）")
+    .requiredOption("--node <id>", "要配对的 nodeId")
+    .option("--roles <list>", "授予的角色位（默认 execute）", "execute")
+    .option("--registry <host:port>", "registry 端点（默认 settings.registry 或 127.0.0.1:9700）")
+    .action(async (opts: { node: string; roles: string; registry?: string }) => {
+      process.exitCode = await cmdPair(
+        opts.node, opts.roles, opts.registry ?? registryEndpoint());
+    });
+
+  program
     .command("mcp")
-    .description("启动 MCP server（stdio）")
+    .description("启动 MCP server（stdio；INITIATOR 职能）")
     .action(async () => {
       await startMcp();
       // stdio server runs until the client disconnects

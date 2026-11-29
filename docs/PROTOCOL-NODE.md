@@ -4,6 +4,13 @@
 > ik1 帧）发起加密注册；主控回 `registered` + `e/pl`（ik2）；其后所有消息
 > 以 `{"t":"d","n":<计数>,"ct":<base64>}` 密文帧双向传输。配对流程见
 > docs/DEPLOYMENT.md §7.4（一次性码 -> 设备公钥登记）。
+>
+> **v1.1 扁平模式**：register 行带 `roles:["execute"|"initiate",...]`（配对
+> 登记、服务端权威校验；initiate 必须配对）；新增 INITIATOR 路由命令
+> `route-goal`/`route-steer`/`route-cancel`/`route-status`/`route-attach`/
+> `list-nodes`（routeAckId 关联，route-ack 回执 accepted/code/reason）；
+> goal 信封携带 `initiatorId`/`provenance`/`hopBudget`；事件/回执按 goal
+> 台账路由回发起节点。服务端独立部署：`rao registry`。
 
 - 状态: v0.10 实现依据
 - 决策记录: 单主控星型拓扑；注册令牌→节点令牌；TCP+JSON Lines+令牌（LAN 明文，TLS 后续）；

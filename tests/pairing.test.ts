@@ -12,7 +12,7 @@ import { mkdtemp, } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { MasterServer } from "../src/master.js";
+import { RegistryServer } from "../src/registry/server.js";
 import {
   initiatorHandshake, noiseSplit, x25519Generate,
 } from "../src/runtime/noise.mjs";
@@ -51,7 +51,7 @@ function dialLine(port: number, msg: Record<string, unknown>): Promise<any> {
 describe("pairing v1", () => {
   it("pair-create (admin) → device pair → enrolled key registers via Noise_IK", async () => {
     const masterStatic = x25519Generate();
-    const master = new MasterServer({ port: 0, noiseStatic: masterStatic });
+    const master = new RegistryServer({ port: 0, noiseStatic: masterStatic });
     const port = await master.start(0);
 
     // 1. admin mints the one-time code (possession of the master token)
@@ -74,7 +74,10 @@ describe("pairing v1", () => {
     expect(existsSync(join(dir, "nodes-noise.json"))).toBe(true);
     const enrolled = JSON.parse(
       await readFile(join(dir, "nodes-noise.json"), "utf8")) as Record<string, string>;
-    expect(enrolled["node-9"]).toBe(deviceKey.pub.toString("base64"));
+    expect(enrolled["node-9"]).toMatchObject({
+      pub: deviceKey.pub.toString("base64"),
+      roles: ["execute"],
+    });
 
     // 3. the SAME key registers via Noise_IK — accepted
     const init = initiatorHandshake(
@@ -95,6 +98,7 @@ describe("pairing v1", () => {
         }) + "\n");
       });
     });
+    if (regReply.type !== "registered") console.error("REG REPLY:", JSON.stringify(regReply));
     expect(regReply.type).toBe("registered");
     const session = init.finish(regReply).session;
     // encrypted ping-pong over the live link
@@ -125,7 +129,7 @@ describe("pairing v1", () => {
 
   it("pair codes are one-time and nodeId-bound", async () => {
     const masterStatic = x25519Generate();
-    const master = new MasterServer({ port: 0, noiseStatic: masterStatic });
+    const master = new RegistryServer({ port: 0, noiseStatic: masterStatic });
     const port = await master.start(0);
     const pc = await dialLine(port, {
       cmd: "pair-create", adminToken: master.enrollmentToken, nodeId: "node-A",
@@ -164,7 +168,7 @@ describe("pairing v1", () => {
 
   it("re-pairing after identity rotation updates the enrollment", async () => {
     const masterStatic = x25519Generate();
-    const master = new MasterServer({ port: 0, noiseStatic: masterStatic });
+    const master = new RegistryServer({ port: 0, noiseStatic: masterStatic });
     const port = await master.start(0);
     const pc = await dialLine(port, {
       cmd: "pair-create", adminToken: master.enrollmentToken, nodeId: "node-R",
