@@ -273,10 +273,17 @@ async function cmdRegistryRun(
     },
   });
   const bound = await server.start(port);
+  let webBound: number | null = null;
+  if (webPort !== undefined) {
+    webBound = await server.startWeb(webPort, webPublic);
+  }
   process.stdout.write(
     `rao registry listening on 0.0.0.0:${bound}\n` +
     `  token: ${server.enrollmentToken}  (${registryTokenPath()})\n` +
-    `  noise: ${keyPath}\n`);
+    `  noise: ${keyPath}\n` +
+    (webBound !== null
+      ? `  web:   http://127.0.0.1:${webBound}/  (read-only; ${webPublic ? "0.0.0.0" : "localhost only"})\n`
+      : ""));
   const iv = setInterval(() => { /* keep alive */ }, 60_000);
   iv.unref?.();
   process.on("SIGTERM", () => { server.stop(); process.exit(0); });
@@ -399,9 +406,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   program
     .command("registry")
     .description("启动注册路由服务端（扁平模式；LAN 场景可架在发起节点本机）")
-    .option("--port <n>", "监听端口", parseNum, 9700)
-    .action(async (opts: { port: number }) => {
-      process.exitCode = await cmdRegistryRun(opts.port);
+    .option("--port <n>", "节点链接监听端口", parseNum, 9700)
+    .option("--web <n>", "只读状态页端口（默认不启用）", parseNum)
+    .option("--web-public", "状态页绑定 0.0.0.0（默认仅 127.0.0.1）", false)
+    .action(async (opts: { port: number; web?: number; webPublic: boolean }) => {
+      process.exitCode = await cmdRegistryRun(
+        opts.port, opts.web, opts.webPublic);
     });
 
   program
