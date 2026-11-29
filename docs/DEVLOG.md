@@ -273,3 +273,13 @@
   （测试链 import 失败）——移除 shebang（部署用 `node rda.mjs`）；
   RunStore.saveReport 改单调序列号命名（同毫秒并发保存丢失报告）。
 - 测试：144 用例（新增 registry 路由 E2E 9 例：角色/路由/台账/overlay）。
+
+## v1.1.1 (2026-11-29) — Registry 只读状态页
+
+- `rao registry --web <port>`：只读状态页（默认绑 127.0.0.1，`--web-public`
+  才绑 0.0.0.0）——节点目录（roles/在线/最后活跃）+ goal 台账（发起者/
+  目标/路由状态）。零依赖内联 HTML，2s 轮询 /status。
+- 安全口径：仅元数据，不展示 goal objective/plan 明文，不含 token/密钥。
+- 附带修复：goal 台账容量上限（500 条，淘汰最早——此前无限增长）；
+  台账写入统一走 ledgerPut（同 goalId 重派发保持插入序）。
+- 测试：146 用例（新增 registry-web 2 例）。

@@ -31,6 +31,7 @@
  * Ported/evolved from src/master.ts (v1.0.0 MasterServer).
  */
 import { createServer, type Server, type Socket } from "node:net";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -109,7 +110,12 @@ interface LedgerEntry {
   initiatorId: string;
   targetId: string;
   state: string;
+  dispatchedMs: number;
+  lastUpdateMs: number;
 }
+
+/** web 台账展示上限（超过淘汰最早的条目；纯内存，无持久化） */
+const MAX_LEDGER_ENTRIES = 500;
 
 interface PairingRecord {
   pub: string;   // base64
@@ -132,6 +138,7 @@ export class RegistryServer {
   private readonly nodes = new Map<string, NodeEntry>();
   /** goal ledger: goalId -> routing record (in-memory only) */
   private readonly ledger = new Map<string, LedgerEntry>();
+  private webServer: HttpServer | null = null;
   private server: Server | null = null;
   private readonly registryReload: { reload(): Promise<void> } | null;
 
@@ -270,6 +277,17 @@ export class RegistryServer {
 
   /* -- routing (ledger-based) ------------------------------------------------ */
 
+  /** 台账写入统一入口：容量上限，超过淘汰最早条目 */
+  private ledgerPut(gid: string, entry: LedgerEntry): void {
+    this.ledger.delete(gid); // 重新派发同名 goalId 时保持插入序
+    this.ledger.set(gid, entry);
+    while (this.ledger.size > MAX_LEDGER_ENTRIES) {
+      const oldest = this.ledger.keys().next().value;
+      if (oldest === undefined) break;
+      this.ledger.delete(oldest);
+    }
+  }
+
   private ledgerRoute(frame: WrappedMsg, fromNodeId: string): void {
     const gid = frame.goalId ?? undefined;
     if (!gid) return;
@@ -277,6 +295,7 @@ export class RegistryServer {
     if (!entry || entry.initiatorId === fromNodeId) return; // not ours / self
     if (frame.type === "goal_status") {
       entry.state = String(frame.status ?? "unknown");
+      entry.lastUpdateMs = Date.now();
     }
     try {
       this.sendToNode(entry.initiatorId, { ...frame, from: fromNodeId });
@@ -328,7 +347,10 @@ export class RegistryServer {
         provenance: [...provenance, fromNodeId],
         hopBudget: hopBudget - 1,
       };
-      this.ledger.set(gid, { initiatorId: fromNodeId, targetId: target, state: "dispatched" });
+      this.ledgerPut(gid, {
+        initiatorId: fromNodeId, targetId: target,
+        state: "dispatched", dispatchedMs: Date.now(), lastUpdateMs: Date.now(),
+      });
       try {
         this.sendToNode(target, { cmd: "goal", goal: envelope });
       } catch (err) {
@@ -431,8 +453,48 @@ export class RegistryServer {
     });
   }
 
+  /** 只读状态页数据源（节点目录 + goal 台账；不含 goal 明文内容） */
+  webStatus(): Record<string, unknown> {
+    return {
+      generatedMs: Date.now(),
+      registryVersion: RAO_VERSION,
+      nodes: this.directory(),
+      goals: [...this.ledger.entries()].map(([goalId, e]) => ({
+        goalId,
+        initiatorId: e.initiatorId,
+        targetId: e.targetId,
+        state: e.state,
+        dispatchedMs: e.dispatchedMs,
+        lastUpdateMs: e.lastUpdateMs,
+      })),
+    };
+  }
+
+  /** 只读状态页（默认绑 127.0.0.1；bindPublic 才绑 0.0.0.0） */
+  startWeb(port: number, bindPublic = false): Promise<number> {
+    const http = createHttpServer((req, res) => {
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store");
+      const url = (req.url ?? "/").split("?")[0];
+      if (url === "/status") {
+        res.end(JSON.stringify(this.webStatus()));
+        return;
+      }
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.end(webPageHtml());
+    });
+    this.webServer = http;
+    return new Promise((resolve, reject) => {
+      http.once("error", reject);
+      http.listen(port, bindPublic ? "0.0.0.0" : "127.0.0.1", () => {
+        resolve((http.address() as { port: number }).port);
+      });
+    });
+  }
+
   stop(): void {
     this.server?.close();
+    this.webServer?.close();
   }
 
   private handleConnection(sock: Socket): void {
@@ -777,4 +839,70 @@ export class MultiTransport implements Transport {
     if (t?.goalEvents) return t.goalEvents(device, goalId);
     return null;
   }
+}
+
+/* ------------------------------------------------------------------------ *
+ * 内联只读状态页（零依赖、无外部资源；2 秒轮询 /status）
+ * 安全口径：仅元数据（节点/角色/在线/goal 路由状态），不展示 goal
+ * objective/plan 明文；不含 token/公钥/私钥。
+ * ------------------------------------------------------------------------ */
+export function webPageHtml(): string {
+  return `<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rao registry</title>
+<style>
+  body { font-family: ui-monospace, Consolas, monospace; background: #111; color: #ddd; margin: 2rem; }
+  h1 { font-size: 1.2rem; color: #9cf; }
+  h2 { font-size: 1rem; color: #9cf; margin-top: 2rem; }
+  table { border-collapse: collapse; width: 100%; font-size: .85rem; }
+  th, td { border: 1px solid #333; padding: .35rem .6rem; text-align: left; }
+  th { color: #9cf; background: #1a1a1a; }
+  .on { color: #6c6; } .off { color: #c66; }
+  .role { color: #fc6; }
+  .meta { color: #777; font-size: .75rem; }
+  tr:hover { background: #1c1c1c; }
+</style>
+</head>
+<body>
+<h1>rao registry <span class="meta" id="ver"></span></h1>
+<p class="meta">只读状态页 · 每 2s 轮询 /status · 绑定地址见启动参数（默认仅本机）</p>
+<h2>节点 <span class="meta" id="nodeCount"></span></h2>
+<table id="nodes"><thead><tr>
+<th>nodeId</th><th>roles</th><th>在线</th><th>peer</th><th>最后活跃</th></tr></thead><tbody></tbody></table>
+<h2>goal 台账 <span class="meta" id="goalCount"></span></h2>
+<table id="goals"><thead><tr>
+<th>goalId</th><th>发起者</th><th>目标</th><th>状态</th><th>派发时间</th><th>最后更新</th></tr></thead><tbody></tbody></table>
+<script>
+function fmt(ms) { return ms ? new Date(ms).toLocaleTimeString() : "-"; }
+async function refresh() {
+  try {
+    const s = await (await fetch("/status")).json();
+    document.getElementById("ver").textContent = "v" + s.registryVersion;
+    const nb = document.querySelector("#nodes tbody");
+    nb.innerHTML = "";
+    for (const n of s.nodes) {
+      nb.insertAdjacentHTML("beforeend",
+        "<tr><td>" + n.nodeId + "</td><td><span class='role'>[" + (n.roles||[]).join(",") + "]</span></td>"
+        + "<td class='" + (n.online ? "on" : "off") + "'>" + (n.online ? "● 在线" : "○ 离线") + "</td>"
+        + "<td>" + (n.peer || "-") + "</td><td>" + fmt(n.lastSeen) + "</td></tr>");
+    }
+    document.getElementById("nodeCount").textContent = "(" + s.nodes.length + ")";
+    const gb = document.querySelector("#goals tbody");
+    gb.innerHTML = "";
+    for (const g of s.goals) {
+      gb.insertAdjacentHTML("beforeend",
+        "<tr><td>" + g.goalId.slice(0, 8) + "…</td><td>" + g.initiatorId + "</td><td>" + g.targetId
+        + "</td><td>" + g.state + "</td><td>" + fmt(g.dispatchedMs) + "</td><td>" + fmt(g.lastUpdateMs) + "</td></tr>");
+    }
+    document.getElementById("goalCount").textContent = "(" + s.goals.length + ")";
+  } catch { /* registry unavailable */ }
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>`;
 }

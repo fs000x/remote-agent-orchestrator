@@ -244,7 +244,11 @@ async function cmdRun(device: string, command: string, timeoutMs: number): Promi
 /* ------------------------------------------------------------------ *
  * registry (standalone 服务端) + pair (一次性配对码)
  * ------------------------------------------------------------------ */
-async function cmdRegistryRun(port: number): Promise<number> {
+async function cmdRegistryRun(
+  port: number,
+  webPort?: number,
+  webPublic = false,
+): Promise<number> {
   // Noise 静态密钥：首次启动自动生成并持久化（配对后链路 E2EE 用）
   const stateDir = process.env.RAO_STATE_DIR ?? join(homedir(), ".rao");
   const keyPath = join(stateDir, "registry-noise.json");
