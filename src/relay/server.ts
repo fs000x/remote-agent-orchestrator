@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 /**
  * rao-relay — blind relay server (borrowed from ds-harness-remote's
  * apps/server design). Forwards opaque bytes between two endpoints of a
@@ -19,7 +20,9 @@
  * Node >= 18, stdlib only. Run: `rao-relay [--port 9900] [--token SECRET]`.
  */
 import { createServer, type Server, type Socket } from "node:net";
+import { fileURLToPath } from "node:url";
 import { createHash, randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
 
 const JOIN_LINE_MAX = 4096;
 const DEFAULT_PORT = 9900;
@@ -234,6 +237,17 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   return 0;
 }
 
-if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split(/[\\/]/).pop() ?? "…")) {
+/** 同 cli.ts：npm bin 是符号链接，必须比较 REAL 路径 */
+function isDirectRun(): boolean {
+  const arg = process.argv[1];
+  if (!arg) return false;
+  try {
+    return realpathSync(arg) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun()) {
   main().then((code) => { process.exitCode = code; });
 }

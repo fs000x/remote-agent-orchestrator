@@ -17,8 +17,9 @@ import {
 } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
+import { realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import {
   DEFAULTS,
   KIND_ASK, KIND_ERROR, KIND_PROGRESS, KIND_RECON, KIND_RESULT,
@@ -910,6 +911,17 @@ export async function main(argv = process.argv.slice(2)) {
   return code;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+/** 入口守卫：比较 REAL 路径（npm bin/符号链接下 argv[1] 是链接路径） */
+function isDirectRun() {
+  const arg = process.argv[1];
+  if (!arg) return false;
+  try {
+    return realpathSync(arg) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun()) {
   main().then((code) => { process.exitCode = code; });
 }

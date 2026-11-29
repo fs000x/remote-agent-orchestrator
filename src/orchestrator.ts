@@ -137,9 +137,14 @@ export class RunStore {
   /* -- reports (history & diff) ------------------------------------------ */
   async listReports(): Promise<Array<Record<string, unknown>>> {
     await mkdir(this.dir, { recursive: true });
+    // 按 (时间戳, 同毫秒序号) 排序——文件名字典序会把 -1 后缀排到
+    // 无后缀之前（'-' < '.'），同毫秒写入的两份报告顺序颠倒，
+    // 导致 diff 取到错误的基线。
+    const names = (await readdir(this.dir))
+      .filter((n) => n.startsWith("report-") && n.endsWith(".json"))
+      .sort(compareReportNames);
     const out: Array<Record<string, unknown>> = [];
-    for (const name of (await readdir(this.dir)).sort()) {
-      if (!name.startsWith("report-") || !name.endsWith(".json")) continue;
+    for (const name of names) {
       try {
         const data = JSON.parse(await readFile(join(this.dir, name), "utf8")) as Record<string, unknown>;
         out.push({
@@ -830,6 +835,18 @@ export class DagRun {
       })),
     };
   }
+}
+
+/** report-<stamp>.json / report-<stamp>-<seq>.json 的时序比较器 */
+export function compareReportNames(a: string, b: string): number {
+  const key = (name: string): [number, number] => {
+    const m = /^report-(\d+)(?:-(\d+))?\.json$/.exec(name);
+    if (!m) return [Number.MAX_SAFE_INTEGER, 0];
+    return [Number(m[1]), m[2] ? Number(m[2]) : 0];
+  };
+  const [sa, qa] = key(a);
+  const [sb, qb] = key(b);
+  return sa !== sb ? sa - sb : qa - qb;
 }
 
 export class Orchestrator {

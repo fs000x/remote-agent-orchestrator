@@ -292,3 +292,18 @@
 - 教训（对应 AGENTS.md 测试纪律的缺口）：CLI 层缺测试——后续为
   registry 启动横幅/参数解析补 CLI 级测试，禁止用无断言的 shell 补丁
   修改多行代码。
+
+## v1.1.3 (2026-11-29) — 修复全局安装空壳 / 报告排序 / 部署手册残留
+
+- **P0 全局安装空壳**：ESM 入口守卫用字符串比较 `argv[1]` 与
+  `import.meta.url`——npm link/全局安装经符号链接暴露时两者永不相等，
+  进程静默退出（`rao --version` 无输出）。四个入口（cli.ts / relay /
+  rda.mjs / rda_daemon.mjs）统一改为 realpath 比较。
+- **P0 关联**：`rao-relay` 的 dist 文件缺 shebang，而 npm 的 shim 直接
+  执行 JS 文件（不经 node）——全局 rao-relay 被 shell 误解析。补 shebang。
+- **P2**：`listReports` 字典序在同毫秒报告（`-1` 后缀）下颠倒，
+  diff 会取错基线。改为 `(stamp, seq)` 数值排序。
+- **P2**：docs/DEPLOYMENT.md 清除 Python 残留（依赖/安装/凭据环/MCP
+  条目示例/goal 示例/验收命令）。
+- 测试：152 用例（新增 binlink 回归 5 例：符号链接执行、rao-relay
+  横幅、shebang、isDirectRun 导出、copy 退化路径）。

@@ -4,10 +4,12 @@
  */
 import { connect } from "node:net";
 import { createInterface } from "node:readline";
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import {
+  existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { DeviceRegistry } from "./devices.js";
 import { Orchestrator } from "./orchestrator.js";
 import { SshTransport } from "./transports/ssh.js";
@@ -438,8 +440,22 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   return typeof process.exitCode === "number" ? process.exitCode : 0;
 }
 
-if (process.argv[1] && import.meta.url ===
-    pathToFileURL(process.argv[1]).href) {
+/**
+ * 入口守卫：npm install -g / npm link 把 dist/cli.js 经 SYMLINK 暴露为
+ * 全局命令，此时 process.argv[1] 是链接路径、import.meta.url 是真实路径，
+ * 直接字符串比较会失败（进程静默退出 = 空壳命令）。必须比较 REAL 路径。
+ */
+export function isDirectRun(): boolean {
+  const arg = process.argv[1];
+  if (!arg) return false;
+  try {
+    return realpathSync(arg) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun()) {
   main().then((code) => { process.exitCode = code; }).catch((err) => {
     console.error(err);
     process.exitCode = 1;

@@ -322,6 +322,27 @@ describe("RunStore reports", () => {
     expect(regressions[0]).toMatchObject({ goalId: "g1", from: "success", to: "failed" });
   });
 
+  it("same-ms reports sort chronologically (suffix -1 after no-suffix)", async () => {
+    const store = new RunStore(join(dir, "runs"));
+    // 手工构造一对同毫秒报告（-1 后缀是后写的）
+    const { writeFile, mkdir } = await import("node:fs/promises");
+    await mkdir(join(dir, "runs"), { recursive: true });
+    const stamp = 1795999999999;
+    await writeFile(join(dir, "runs", `report-${stamp}.json`),
+      JSON.stringify({ generatedMs: stamp, matrix: [], successCount: 1, failCount: 0, tag: "first" }));
+    await writeFile(join(dir, "runs", `report-${stamp}-1.json`),
+      JSON.stringify({ generatedMs: stamp, matrix: [], successCount: 2, failCount: 0, tag: "second" }));
+    const reports = await store.listReports();
+    expect(reports.map((r) => r.file)).toEqual([
+      `report-${stamp}.json`, `report-${stamp}-1.json`,
+    ]);
+    // diff 基线取 reports[len-2] / reports[len-1] 时不再颠倒
+    const base = await store.loadReport(reports[0].file as string);
+    const newer = await store.loadReport(reports[1].file as string);
+    expect(base.tag).toBe("first");
+    expect(newer.tag).toBe("second");
+  });
+
   it("loadReport rejects path traversal", async () => {
     const store = new RunStore(join(dir, "runs"));
     await expect(store.loadReport("../escape.json")).rejects.toThrow(/bare filename/);

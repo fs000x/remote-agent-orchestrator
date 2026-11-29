@@ -13,7 +13,7 @@
 控制机（ZCode / Claude Code 所在）
   rao CLI ──安装/配置──▶ ~/.zcode、~/.claude 注入（MCP + Skill）
   rao mcp（MCP server，会话启动时拉起）
-        ├── SSH Transport ──▶ 远程设备 A（rda_daemon 或一次性 rda.py）
+        ├── SSH Transport ──▶ 远程设备 A（rda_daemon.mjs 或一次性 rda.mjs）
         └── 节点主控 :9700 ◀── 远程设备 B（daemon 主动拨出注册，transport=node）
 ```
 
@@ -30,7 +30,8 @@
 
 ### 1.1 依赖（控制机）
 
-- Python **3.10+**
+- **Node.js ≥ 18**（唯一运行时依赖；rao 本身零第三方运行时依赖，
+  仅 npm 安装的打包依赖）
 - 想接入的 Agent 宿主：ZCode 桌面端，或 Claude Code
 - （SSH 模式）能 `ssh user@device` 登录设备（密码认证即可）
 
@@ -49,11 +50,11 @@ npm link          # 全局 rao / rao-relay 命令
 验证：
 
 ```bash
-rao --version        # 应输出 rao 0.11.0
+rao --version        # 应输出 rao 1.1.3
 ```
 
-> 源码开发态下把下文所有 `rao` 替换为 `./.venv/Scripts/rao.exe`（Windows）
-> 或 `./.venv/bin/rao`（POSIX）。
+> 源码开发态（未 `npm link`）下，把下文所有 `rao` 替换为 `node dist/cli.js`
+> （在仓库根目录执行）。
 
 ---
 
@@ -62,15 +63,15 @@ rao --version        # 应输出 rao 0.11.0
 在每台设备上确认：
 
 ```bash
-node --version    # 需 ≥ 3.8（daemon/rda 为 stdlib-only，无需 pip 安装任何东西）
+node --version    # 需 ≥ 18（daemon/rda 为零依赖 .mjs，无需安装任何包）
 uname -sm            # Linux/macOS
 whoami; hostname     # 记下用户名与主机名（节点模式下主机名 = 节点 id）
 ```
 
 可选（只有想用「agent 模式」时才需要）：`gcc/make` 等常规工具链。
 
-**不需要预装任何东西**：rao 会在首次派发前自动把运行时（rda.py / rda_daemon.mjs /
-protocol.py）经 SFTP 上传到设备的 `rdaDir`（默认 `$HOME/.rao/runtime`）。
+**不需要预装任何东西**：rao 会在首次派发前自动把运行时（rda.mjs / protocol.mjs /
+rda_daemon.mjs / noise.mjs）经 SFTP 上传到设备的 `rdaDir`（默认 `$HOME/.rao/runtime`）。
 
 ---
 
@@ -108,12 +109,8 @@ rao devices add
 }
 ```
 
-**凭据链**：OS keyring（可选，`pip install "rao[keyring]"`）→ 配置文件。
-推荐把密码放进 keyring 后删除配置里的 `auth.password`：
-
-```python
-python -c "import keyring; keyring.set_password('rao','dev-a','your-password')"
-```
+**凭据链**：OS keyring（可选依赖 npm 包 `keyring`）→ 配置文件 `auth.password`。
+keyring 未安装时直接读配置文件即可（推荐；公钥绝不安装，认证只走密码）。
 
 ### 3.3 验证设备可用性
 
@@ -167,7 +164,7 @@ rao setup
 它做三件事（写前自动备份到 `~/.rao/backups/`，可回滚）：
 
 1. 在 `~/.zcode/cli/config.json`（`mcp.servers`）或 `~/.claude.json`
-   （`mcpServers`）写入 MCP 条目：`<python> -m rao.server`
+   （`mcpServers`）写入 MCP 条目：`node <安装目录>/dist/cli.js mcp`
 2. 部署 Skill 到 `~/.zcode/skills/` 或 `~/.claude/skills/`
 3. 写 `~/.rao/manifest.json`（回滚依据）
 
@@ -256,9 +253,9 @@ cd ~ && claude -p "只回复两个字：成功"
 
 ### 6.4 在 rao 中使用
 
-```python
-goal = {
-  "agent": "claude",              # 整目标托管
+```jsonc
+{
+  "agent": "claude",              // 整目标托管
   "objective": "把当前目录的构建跑通并修复失败用例",
   "workspace": "/home/user/project",
   "constraints": {
@@ -362,14 +359,15 @@ rao-relay --port 9900          # join 后字节原样转发，永不解密
 
 | 检查 | 命令 | 期望 |
 |---|---|---|
-| CLI 可用 | `rao --version` | `rao 0.11.0` |
+| CLI 可用 | `rao --version` | `rao 1.1.3` |
 | 设备在线 | `rao devices list` | `online=True creds=True` |
 | 远端运行时 | `rao doctor` | `RDA 运行时: 就绪` |
 | 单命令闭环 | `rao run --device X "uname -a"` | `status: success` |
 | Agent 注入 | `rao doctor` | `injected=True` |
 | 会话工具 | 宿主「设置 → MCP」 | 已连接，9 工具 |
 | （可选）agent 模式 | `claude -p "回复：ok"`（设备上） | 返回文本 |
-| 自测 | `pytest tests/ -q` | `90 passed`（真机用例在设备可达时执行） |
+| 自测 | `npm test` | `146 passed`（L1-L5 无外部网络） |
+| 真机闸门 | `node scripts/device-verify.mjs` | `ALL real-device verification PASSED`（T1-T6） |
 
 ---
 
