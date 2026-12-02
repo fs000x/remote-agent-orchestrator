@@ -514,7 +514,6 @@ export class RegistryServer {
     rl.on("line", (raw) => {
       const line = raw.trim();
       if (!line) return;
-      console.error(`[registry] raw (${nodeId ?? "anon"}): ${line.slice(0, 80)}`);
       if (session && nodeId !== null) {
         let frame: WrappedMsg;
         try { frame = JSON.parse(line); } catch { return; }
@@ -676,10 +675,13 @@ export class RegistryServer {
           capabilities = JSON.parse(res.payload.toString("utf8"));
         } catch { /* empty/legacy payload tolerated */ }
         session = noiseSplit(res.hs, false);
-        roles = enrolled.roles; // server-authoritative
+        // 服务端权威：授权只认配对登记的角色位。claimed 是节点自报，
+        // 不构成授权依据；仅当二者不一致时告警（旧版 node-key.json
+        // 可能没有 roles 字段，不能因元数据漂移拒绝注册）。
+        roles = enrolled.roles;
         if (JSON.stringify(claimed) !== JSON.stringify(roles)) {
-          throw new NoiseError(
-            `roles mismatch: claimed ${JSON.stringify(claimed)}, enrolled ${JSON.stringify(roles)}`,
+          console.error(
+            `[registry] node ${nid} claimed roles ${JSON.stringify(claimed)}, using enrolled ${JSON.stringify(roles)}`,
           );
         }
         const reply = res.reply as Record<string, unknown>;

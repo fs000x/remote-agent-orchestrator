@@ -393,11 +393,21 @@ async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey 
             // ik2 from the master completes the Noise_IK handshake
             let reply;
             try { reply = JSON.parse(line); } catch { return; }
+            if (reply.type === "error") {
+              // 服务端拒绝原因要原样透出，不能被 finish() 包装成
+              // "malformed ik2 frame"（会把 roles/身份问题藏起来）
+              log(`register rejected by master: ${reply.message}`);
+              fail("register rejected");
+              return;
+            }
             try {
               const res = pendingHandshake.finish(reply);
               session = res.session;
               pendingHandshake = null;
-              log(`registered with master ${host}:${mport} (noise-ik-v1)`);
+              if (Array.isArray(reply.roles) && reply.roles.length) {
+                myRoles = reply.roles; // 服务端权威
+              }
+              log(`registered with master ${host}:${mport} (noise-ik-v1, roles=${JSON.stringify(myRoles)})`);
             } catch (err) {
               log(`noise handshake failed: ${err.message}`);
               fail("noise handshake failed");
@@ -427,7 +437,10 @@ async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey 
               return;
             }
             authed = true;
-            log(`registered with master ${host}:${mport}`);
+            if (Array.isArray(msg.roles) && msg.roles.length) {
+              myRoles = msg.roles; // 服务端权威
+            }
+            log(`registered with master ${host}:${mport} (roles=${JSON.stringify(myRoles)})`);
             backoff = 500;
             // resubscribe running goals to this connection
             for (const rec of state.goals.values()) {
@@ -492,17 +505,19 @@ async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey 
           );
           pendingHandshake = init;
           rawSend({
-            cmd: "register", nodeId, token: enrollToken, sec: "noise-ik-v1",
+            cmd: "register", nodeId, token: enrollToken, roles: myRoles,
+            sec: "noise-ik-v1",
             e: init.frame.e, s: init.frame.s, pl: init.frame.pl,
           });
         } else {
           rawSend({
-            cmd: "register", nodeId, token: enrollToken, capabilities: caps,
+            cmd: "register", nodeId, token: enrollToken, roles: myRoles,
+            capabilities: caps,
           });
         }
       });
     } catch (err) {
-      log(`master link lost: ${err?.stack || err}`);
+      log(`master link lost: ${err?.message ?? err}`);
     }
     await new Promise((r) => setTimeout(r, backoff));
     backoff = Math.min(backoff * 2, 30000);
@@ -853,8 +868,21 @@ export async function cmdPair(masterEndpoint, nodeId, code) {
     process.stdout.write(JSON.stringify(reply ?? { type: "error", message: "no reply" }) + "\n");
     return 1;
   }
+  if (!reply.masterNoisePub) {
+    // registry 未配置 Noise 静态密钥时配对毫无意义——明确失败，
+    // 而不是写一份 masterPub 为空的 node-key.json 让后续握手莫名失败
+    process.stdout.write(JSON.stringify({
+      type: "error",
+      message: "registry returned no masterNoisePub (registry has no noise key configured)",
+    }) + "\n");
+    return 1;
+  }
   keyPair.masterPub = reply.masterNoisePub;
   keyPair.enrollmentToken = reply.enrollmentToken;
+  // 配对授予的角色必须落盘：daemon 用它在注册时自报，客户端用它派发
+  keyPair.roles = Array.isArray(reply.roles) && reply.roles.length
+    ? reply.roles
+    : ["execute"];
   keyPair.master = masterEndpoint;
   keyPair.nodeId = nodeId;
   keyPair.pairedAtMs = nowMs();

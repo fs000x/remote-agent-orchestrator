@@ -181,7 +181,9 @@ export class RegistryClient {
     this.nodeId = opts.nodeId;
     this.token = opts.token;
     this.noiseKey = opts.noiseKey ?? null;
-    this.roles = (opts.noiseKey?.roles as string[] | undefined) ?? ["initiate"];
+    // 最小权限默认：角色以配对登记为准（服务端权威）；缺 roles 时
+    // 不能默认索要 initiate
+    this.roles = (opts.noiseKey?.roles as string[] | undefined) ?? ["execute"];
   }
 
   readonly roles: string[];
@@ -231,6 +233,12 @@ export class RegistryClient {
             if (pendingHandshake) {
               let reply: Record<string, unknown>;
               try { reply = JSON.parse(line); } catch { return; }
+              if (reply.type === "error") {
+                // 透出服务端拒绝原因（roles/身份），不要包装成握手解析错误
+                console.error(`[registry-client] register rejected: ${String(reply.message ?? "")}`);
+                fail();
+                return;
+              }
               try {
                 const res = pendingHandshake.finish(reply);
                 this.session = res.session;
@@ -274,6 +282,13 @@ export class RegistryClient {
             this.dispatchInbound(JSON.parse(line) as Record<string, unknown>);
           });
           // outbound register (noise when a paired identity exists)
+          if (this.noiseKey && !this.noiseKey.masterPub) {
+            console.error(
+              "[registry-client] node-key.json has no masterPub; re-pair this node",
+            );
+            fail();
+            return;
+          }
           if (this.noiseKey) {
             const init = initiatorHandshake(
               {

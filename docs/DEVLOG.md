@@ -307,3 +307,25 @@
   条目示例/goal 示例/验收命令）。
 - 测试：152 用例（新增 binlink 回归 5 例：符号链接执行、rao-relay
   横幅、shebang、isDirectRun 导出、copy 退化路径）。
+
+## v1.1.4 (2026-12-02) — 修复双角色注册 + ESM require（部署期报告）
+
+- **P1 双角色节点无法注册**（报告问题 1，两处缺陷叠加）：
+  - `cmdPair` 未把配对响应里的 `roles` 写入 node-key.json；
+  - daemon 注册帧从不携带 `roles`；服务端又以串联相等做强校验，
+    于是任何非默认单角色组合都必然 `roles mismatch` → 无限重试。
+  - 修复：roles 落盘 + 注册帧携带 + 服务端以配对登记为权威（claimed
+    仅自报，偏差告警不拒绝，兼容旧 node-key）；客户端默认角色收敛为
+    最小权限 `["execute"]`；握手失败时透出服务端真实原因，不再包装成
+    `malformed ik2 frame`。
+- **P1 `rao pair` CLI 崩溃**（报告问题 2）：ESM 里残留裸
+  `require("node:net")`（同函数已静态 import connect，属影子语句）——
+  删除；新增 ESM 门禁测试：未绑定 createRequire 的源码文件禁止裸
+  require（含运行时 .mjs）。
+- 附带加固：daemon 链接失败日志不再打印完整堆栈；cmdPair 在 registry
+  无 noise 密钥（masterPub 为空）时明确失败；RegistryClient 缺 masterPub
+  时给出"重新配对"的明确错误。
+- 说明：报告关于 `devices.ts` keyring 的判定不成立——该文件已有
+  `createRequire(import.meta.url)` 绑定，未装 keyring 时按设计回退配置
+  文件（实测 `passwordOf → from-config`）。
+- 测试：159 用例（新增 roles-dual 4 例、cli-pair/ESM 门禁 3 例）。

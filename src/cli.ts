@@ -295,7 +295,6 @@ async function cmdRegistryRun(
 }
 
 function dialOneShot(port: number, msg: Record<string, unknown>): Promise<any> {
-  const { connect } = require("node:net") as typeof import("node:net");
   return new Promise((resolve) => {
     const sock = connect({ host: "127.0.0.1", port });
     const guard = setTimeout(
