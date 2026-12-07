@@ -358,6 +358,9 @@ async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey 
         const sock = connect({ host, port: mport }, () => {
           clearTimeout(connectGuard);
           sock.setNoDelay?.(true);
+          // 内核保活：NAT/防火墙静默回收空闲连接后，首次写入才暴露
+          // （EPIPE）。keepalive 让内核主动探测，避免"静默死链"。
+          sock.setKeepAlive?.(true, 10000);
         });
         const connectGuard = setTimeout(() => fail("connect timeout"), 10000);
         const rawSend = makeSend(sock);
@@ -375,6 +378,9 @@ async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey 
           if (closed) return;
           closed = true;
           clearTimeout(connectGuard);
+          stopHeartbeat();
+          session = null;
+          pendingHandshake = null;
           log(`master link lost: ${why}`);
           // drop our subscriptions on this dead link
           for (const rec of state.goals.values()) {
@@ -384,7 +390,38 @@ async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey 
           sock.destroy();
           resolveLink();
         };
-        sock.on("error", (err) => fail(String(err)));
+
+        // 应用层心跳：不只是防呆——空闲链路被中间设备静默丢弃时，
+        // 心跳会在 1~2 个周期内发现并触发重连（自愈），而不是等到
+        // 第一次业务写入才 EPIPE 且无法恢复。
+        let heartbeat = null;
+        let lastPongMs = Date.now();
+        const stopHeartbeat = () => {
+          if (heartbeat) {
+            clearInterval(heartbeat);
+            heartbeat = null;
+          }
+        };
+        const startHeartbeat = () => {
+          stopHeartbeat();
+          const every = Number(process.env.RAO_LINK_HEARTBEAT_MS ?? 15000) || 15000;
+          const pongTimeout = Number(process.env.RAO_LINK_PONG_TIMEOUT_MS ?? 45000) || 45000;
+          lastPongMs = Date.now();
+          heartbeat = setInterval(() => {
+            if (Date.now() - lastPongMs > pongTimeout) {
+              fail(`heartbeat timeout (no pong in ${pongTimeout}ms)`);
+              return;
+            }
+            try {
+              send({ cmd: "ping" });
+            } catch { /* socket error path handles the failure */ }
+          }, every);
+          heartbeat.unref?.();
+        };
+        sock.on("error", (err) => fail(
+          `socket ${err.code ? err.code + " " : ""}${err.message}` +
+          (err.address ? ` (${err.address}:${err.port})` : ""),
+        ));
         sock.on("close", () => fail("EOF"));
         rl.on("line", (raw) => {
           const line = raw.trim();
@@ -407,6 +444,7 @@ async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey 
               if (Array.isArray(reply.roles) && reply.roles.length) {
                 myRoles = reply.roles; // 服务端权威
               }
+              startHeartbeat();
               log(`registered with master ${host}:${mport} (noise-ik-v1, roles=${JSON.stringify(myRoles)})`);
             } catch (err) {
               log(`noise handshake failed: ${err.message}`);
@@ -440,12 +478,17 @@ async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey 
             if (Array.isArray(msg.roles) && msg.roles.length) {
               myRoles = msg.roles; // 服务端权威
             }
+            startHeartbeat();
             log(`registered with master ${host}:${mport} (roles=${JSON.stringify(myRoles)})`);
             backoff = 500;
             // resubscribe running goals to this connection
             for (const rec of state.goals.values()) {
               if (rec.status === "running") rec.subscribers.push(send);
             }
+            return;
+          }
+          if (msg.type === "pong") {
+            lastPongMs = Date.now();
             return;
           }
           const cmd = msg.cmd;
@@ -481,6 +524,17 @@ async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey 
               } else {
                 rec.engine.inject(payload);
                 send({ type: "receipt", goalId: msg.goalId, ack: msg.ack, queued: "delivered" });
+              }
+            } else if (cmd === "status") {
+              const rec = state.goals.get(msg.goalId);
+              if (!rec) {
+                send({ type: "error", goalId: msg.goalId, message: "unknown goalId" });
+              } else {
+                send({
+                  type: "goal_snapshot", goalId: msg.goalId,
+                  status: rec.status, exit: rec.exitCode,
+                  events: rec.events.slice(-50),
+                });
               }
             } else if (cmd === "ping") {
               send({ type: "pong", ts: nowMs() });

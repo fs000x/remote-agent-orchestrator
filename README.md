@@ -5,9 +5,9 @@
 可审计。产品定位与边界见 [docs/PRODUCT.md](docs/PRODUCT.md)；
 从零部署到真机跑通见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
-- 当前版本：**1.1.4**（`src/version.ts` 为唯一版本来源；Python 实现已归档于
+- 当前版本：**1.1.5**（`src/version.ts` 为唯一版本来源；Python 实现已归档于
   `legacy/python-v0.11.1` 分支/tag，本仓库为 **Node.js / TypeScript 重写版**）
-- 测试：**159 个用例**（单元 / 编排 / 运行时进程 / 传输栈 / Noise_IK / 配对 /
+- 测试：**162 个用例**（单元 / 编排 / 运行时进程 / 传输栈 / Noise_IK / 配对 /
   Registry 路由）+ 真机 T1-T6 + T7（`scripts/device-verify.mjs`）
 - 许可：MIT
 - 仓库不变量（agents & contributors 必读）：[AGENTS.md](AGENTS.md)
@@ -58,6 +58,7 @@ rao doctor              # 诊断：Agent / 设备 / 远端能力（RDA、claude�
 | provision | 运行时 `.mjs` 哈希比对自动补部署 + codeHash 变更重启 daemon（单实例保证） |
 | 控制面 | steer/cancel 走 inject-one（全新 SSH 连接注入，回执 delivered/pending/dropped） |
 | Registry（扁平模式） | `rao registry` 独立服务端：INITIATOR 与 EXECUTOR 全部拨入注册；INITIATOR 的派发经 `route-goal` 路由到任意 EXECUTOR，事件按 goal 台账路由回发起节点；两档**正交角色位**（`execute`/`initiate`，配对授予，initiate 必须配对） |
+| 链路自愈 | 内核 TCP keepalive + 应用层心跳（15s/45s，环境变量可调）；空闲被中间设备静默回收时自动重连，无 `EHOSTUNREACH` 死循环 |
 | 节点链路加密 | 可选 **Noise_IK E2EE**（`rao pair` 一次性码登记设备公钥，prologue 绑定 nodeId，重放/篡改 fail-closed） |
 | 盲转发 relay | `rao-relay`：join 后字节原样转发、永不解密（中继部署在公网时两端仍端到端加密） |
 

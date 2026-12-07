@@ -258,11 +258,21 @@ export class RegistryServer {
     if (!node || node.sock === null) {
       throw new Error(`node ${nodeId} not connected`);
     }
-    if (node.session) {
-      node.sock.write(JSON.stringify(node.session.send(obj)) + "\n");
-      return;
+    try {
+      if (node.session) {
+        node.sock.write(JSON.stringify(node.session.send(obj)) + "\n");
+      } else {
+        node.sock.write(JSON.stringify(obj) + "\n");
+      }
+    } catch (err) {
+      // 写失败立即标记离线：否则 registry 认为在线、节点已断开，
+      // 两侧状态不一致（报告中的"派发后永久失效"类故障）。
+      const deadSock = node.sock;
+      node.sock = null;
+      node.session = null;
+      try { deadSock.destroy(); } catch { /* already gone */ }
+      throw err instanceof Error ? err : new Error(String(err));
     }
-    node.sock.write(JSON.stringify(obj) + "\n");
   }
 
   nodeAlive(nodeId: string): boolean {
@@ -499,16 +509,23 @@ export class RegistryServer {
 
   private handleConnection(sock: Socket): void {
     sock.setNoDelay?.(true);
+    // 与 daemon 侧对齐：内核保活，避免静默死链
+    sock.setKeepAlive?.(true, 10000);
     const rl = createInterface({ input: sock, terminal: false });
     rl.on("error", () => { /* socket error handled below */ });
     let nodeId: string | null = null;
     let session: NoiseSessionShape | null = null;
     const peer = sock.remoteAddress ?? "?";
     const writeLine = (obj: Record<string, unknown>): void => {
-      if (session) {
-        sock.write(JSON.stringify(session.send(obj)) + "\n");
-      } else {
-        sock.write(JSON.stringify(obj) + "\n");
+      try {
+        if (session) {
+          sock.write(JSON.stringify(session.send(obj)) + "\n");
+        } else {
+          sock.write(JSON.stringify(obj) + "\n");
+        }
+      } catch {
+        // 写失败（对端已死）：关闭本连接；状态由 close 处理器清理
+        try { sock.destroy(); } catch { /* already gone */ }
       }
     };
     rl.on("line", (raw) => {
@@ -555,6 +572,14 @@ export class RegistryServer {
     writeLine: (obj: Record<string, unknown>) => void,
     _sock: Socket,
   ): void {
+    // 应用层心跳应答：daemon 每 15s 发 ping，registry 必须回 pong，
+    // 否则 daemon 会判定链路死亡并周期性重连（会打断长 goal）。
+    if (msg.cmd === "ping") {
+      writeLine({ type: "pong", ts: Date.now() });
+      const node = this.nodes.get(nodeId);
+      if (node) node.lastSeen = Date.now();
+      return;
+    }
     if (msg.cmd && String(msg.cmd).startsWith("route-") || msg.cmd === "list-nodes") {
       this.handleRoute(msg, nodeId, writeLine);
       const node = this.nodes.get(nodeId);

@@ -329,3 +329,31 @@
   `createRequire(import.meta.url)` 绑定，未装 keyring 时按设计回退配置
   文件（实测 `passwordOf → from-config`）。
 - 测试：159 用例（新增 roles-dual 4 例、cli-pair/ESM 门禁 3 例）。
+
+## v1.1.5 (2026-12-07) — 节点链路自愈（跨机失效报告）
+
+报告：跨机 EXECUTOR 派发后链路 `write EPIPE`，重连持续 `EHOSTUNREACH`，
+重启 daemon 才恢复；本地回环不复现。我们在 Windows↔Linux 真实网卡上
+（含 40s 静置后派发）未能复现 mac 侧现象，但报告揭示的代码缺口全部属实，
+且正好构成"静默死链 → 首次写入 EPIPE → 不自愈"这一故障类：
+
+- **无内核 keepalive**：双方 socket 增加 `setKeepAlive(true, 10000)`。
+- **无应用层心跳**：daemon 每 15s `ping`，45s 无 `pong` 判定链路死亡并
+  自动重连（修掉了"必须人工重启 daemon"）；周期可用
+  `RAO_LINK_HEARTBEAT_MS` / `RAO_LINK_PONG_TIMEOUT_MS` 覆盖（测试用）。
+- **registry 不回 pong**（心跳引入时发现的配套缺口）：补齐，否则
+  45s 后周期性重连会打断长 goal；已加"真实 registry 下超时周期内不断链"
+  的回归测试。
+- **daemon 主链路缺 `status` 处理**：registry 的 `goalEvents` 对账永远
+  拿不到快照 → 补齐 `goal_snapshot` 应答。
+- **registry `sendToNode` 写失败无处理**：现在写失败立即标记节点离线、
+  销毁 socket 并抛出，避免"registry 认为在线 / 节点已断"的两侧分叉；
+  `writeLine` 同样不再向协议处理器抛异常。
+- **诊断**：socket error 日志带 `code/address/local`；daemon 链接失败不再
+  dump 完整堆栈。
+- **跨机闸门**：新增 `scripts/registry-verify.mjs`（真实网卡 Registry +
+  远程 EXECUTOR + 本机 INITIATOR；可配 `--idle-ms`，默认 30s；校验连续
+  两次派发成功且日志零 `master link lost`）。本次以 `--idle-ms 50000`
+  （> pong 超时）通过：零断链、两次 success。
+- 测试：162 用例（新增 link-heartbeat 3 例：无 pong 自愈、有 pong 不断链、
+  status 快照）。
