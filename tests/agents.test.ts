@@ -153,14 +153,14 @@ describe("cli: devices add/list/remove", () => {
   it("add writes credentials, replaces by id, remove deletes", async () => {
     const cfg = join(dir, "devices.json");
     await cmdDevicesAdd({
-      id: "box1", host: "192.0.2.10", port: "22", user: "diablo",
-      password: "1", workspace: "/home/diablo/ws", configPath: cfg,
+      id: "box1", host: "192.0.2.10", port: "22", user: "tester",
+      password: "test-password", workspace: "/home/tester/ws", configPath: cfg,
     });
     const saved = JSON.parse(await readFile(cfg, "utf8"));
     expect(saved.devices).toHaveLength(1);
     expect(saved.devices[0]).toMatchObject({
-      id: "box1", host: "192.0.2.10", user: "diablo",
-      auth: { type: "password", password: "1" },
+      id: "box1", host: "192.0.2.10", user: "tester",
+      auth: { type: "password", password: "test-password" },
     });
 
     await cmdDevicesAdd({

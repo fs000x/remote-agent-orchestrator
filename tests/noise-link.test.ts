@@ -82,6 +82,7 @@ function secureRegister(
   );
   const sock = connect({ host: "127.0.0.1", port });
   const lines: any[] = [];
+  const rawLines: any[] = [];
   let session: ReturnType<typeof noiseSplit> | null = null;
   let done: ((ok: boolean) => void) | null = null;
   const handshake = new Promise<boolean>((resolve) => { done = resolve; });
@@ -92,6 +93,7 @@ function secureRegister(
     if (!t) return;
     let m: any;
     try { m = JSON.parse(t); } catch { return; }
+    rawLines.push(m);
     if (!session && m.type === "registered" && m.e) {
       try {
         const res = init.finish(m);
@@ -122,9 +124,48 @@ function secureRegister(
     ...init.frame,
   });
   return {
-    handshake, lines, raw, destroy: () => sock.destroy(),
+    handshake, lines, rawLines, raw, destroy: () => sock.destroy(),
   };
 }
+
+describe("noise nonce continuity (issue report 4.1 check)", () => {
+  it("handshake reply is plaintext and does NOT consume data-frame nonce 0", async () => {
+    const masterStatic = x25519Generate();
+    const server = new RegistryServer({ port: 0, noiseStatic: masterStatic });
+    const port = await server.start(0);
+    const deviceKey = x25519Generate();
+    const pc = await pairCreate(port, server.enrollmentToken, "node-nonce", ["execute"]);
+    await devicePair(port, pc.code, "node-nonce", deviceKey.pub.toString("base64"));
+
+    const node = secureRegister(port, "node-nonce", server.enrollmentToken, deviceKey, masterStatic.pub);
+    expect(await node.handshake).toBe(true);
+
+    // 注册应答必须是明文 {type:"registered", e, pl}，而不是 {t:"d", n, ct}
+    const regRaw = node.rawLines.find((m) => m.type === "registered");
+    expect(regRaw).toBeTruthy();
+    expect(regRaw.e).toBeTruthy();
+    expect(regRaw.t).toBeUndefined();
+
+    // registry 发出的第一条业务帧必须是 n=0（未被应答消耗），且可被解密
+    (server as unknown as {
+      sendToNode: (id: string, obj: Record<string, unknown>) => void;
+    }).sendToNode("node-nonce", { type: "probe-after-handshake" });
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline &&
+           !node.rawLines.some((m) => m.t === "d")) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const firstData = node.rawLines.find((m) => m.t === "d");
+    expect(firstData).toBeTruthy();
+    expect(firstData.n).toBe(0); // 若应答被 session.send 包装过，这里会是 1
+    // 且 node 侧能成功解密（能出现在 lines 里）
+    await new Promise((r) => setTimeout(r, 100));
+    expect(node.lines.some((m) => m.type === "probe-after-handshake")).toBe(true);
+
+    node.destroy();
+    server.stop();
+  }, 20000);
+});
 
 describe("Noise_IK link security (RegistryServer)", () => {
   it("paired node registers securely; roles are server-authoritative", async () => {

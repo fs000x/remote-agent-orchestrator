@@ -70,6 +70,27 @@ function log(msg) {
   process.stderr.write(`[rda-daemon] ${msg}\n`);
 }
 
+/** 用子进程探测 master 可达性（进程级网络阻断的自愈判定，见 masterLinkLoop） */
+async function probeMasterFromChild(host, port) {
+  try {
+    const { spawn } = await import("node:child_process");
+    return await new Promise((resolve) => {
+      const src =
+        'import net from "node:net";' +
+        `const n=net.connect({host:${JSON.stringify(host)},port:${Number(port)},family:4});` +
+        'n.on("connect",()=>{try{n.destroy()}catch{};process.exit(0)});' +
+        'n.on("error",()=>process.exit(1));' +
+        'setTimeout(()=>process.exit(2),3000);';
+      const probe = spawn(process.execPath,
+        ["--input-type=module", "-e", src], { stdio: "ignore" });
+      probe.on("exit", (code) => resolve(code === 0));
+      probe.on("error", () => resolve(false));
+    });
+  } catch {
+    return false;
+  }
+}
+
 function loadDaemonJson() {
   try {
     return JSON.parse(readFileSync(DAEMON_JSON, "utf8"));
@@ -349,19 +370,28 @@ async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey 
   let myRoles = Array.isArray(noiseKey?.roles) && noiseKey.roles.length
     ? noiseKey.roles : ["execute"];
   let backoff = 500;
+  let consecutiveConnectFails = 0;
   for (;;) {
     try {
       await new Promise((resolveLink) => {
         // NOTE: no connect({timeout}) — that installs an IDLE timeout and
         // would drop the link during quiet goal phases; connect guarding
         // is done via the one-shot timer below instead.
-        const sock = connect({ host, port: mport }, () => {
-          clearTimeout(connectGuard);
-          sock.setNoDelay?.(true);
+        // 目标是 IPv4 字面量时显式 family:4：部分 macOS 网络栈在双栈
+        // 回退下会对 IPv6 尝试直接报 EHOSTUNREACH 而不回退 IPv4。
+        // 主机名保持默认（可能解析到 IPv6）。
+        const isIpv4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+        const sock = connect(
+          isIpv4 ? { host, port: mport, family: 4 } : { host, port: mport },
+          () => {
+            clearTimeout(connectGuard);
+            consecutiveConnectFails = 0;
+            sock.setNoDelay?.(true);
           // 内核保活：NAT/防火墙静默回收空闲连接后，首次写入才暴露
           // （EPIPE）。keepalive 让内核主动探测，避免"静默死链"。
-          sock.setKeepAlive?.(true, 10000);
-        });
+            sock.setKeepAlive?.(true, 10000);
+          },
+        );
         const connectGuard = setTimeout(() => fail("connect timeout"), 10000);
         const rawSend = makeSend(sock);
         // session-aware send: wraps when the Noise_IK session is up
@@ -387,7 +417,12 @@ async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey 
             const i = rec.subscribers.indexOf(send);
             if (i >= 0) rec.subscribers.splice(i, 1);
           }
-          sock.destroy();
+          // 先摘除监听再销毁：避免旧 socket 的 close/error 事件在下一轮
+          // 连接建立后仍被投递，污染新链路的会话状态。
+          try { rl.removeAllListeners(); } catch { /* noop */ }
+          try { sock.removeAllListeners("error"); } catch { /* noop */ }
+          try { sock.removeAllListeners("close"); } catch { /* noop */ }
+          try { sock.destroy(); } catch { /* already gone */ }
           resolveLink();
         };
 
@@ -571,10 +606,34 @@ async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey 
         }
       });
     } catch (err) {
+      // connect 阶段失败（EHOSTUNREACH/ECONNREFUSED 等）走这里
+      consecutiveConnectFails += 1;
       log(`master link lost: ${err?.message ?? err}`);
+      if (consecutiveConnectFails >= 3) {
+        backoff = Math.max(backoff, 1000); // 连续失败下限 1s
+      }
+      // 进程级网络失效的可选自愈：连续多次 connect 失败后，用**子进程**
+      // 探测 master。子进程是独立的授权上下文——若它通、本进程不通，
+      // 说明本进程网络被外部策略阻断（典型：企业零信任/EDR 对长期后台
+      // 进程回收授权）。此时以 exit(75) 交给 supervisor 重启新进程。
+      // 必须用子进程：同进程新 socket 与坏 socket 共享进程级状态，
+      // 探测必然一起失败，无法区分"网络真断"与"仅本进程被阻断"。
+      const selfhealFails = Number(process.env.RAO_LINK_SELFHEAL_FAILS ?? 8) || 8;
+      if (process.env.RAO_LINK_SELFHEAL === "1" &&
+          consecutiveConnectFails >= selfhealFails) {
+        consecutiveConnectFails = 0; // 避免每轮都 spawn 探测
+        const reachable = await probeMasterFromChild(host, mport);
+        if (reachable) {
+          log("self-heal: child process CAN reach master but this process cannot — " +
+              "process-level network blocked; exiting(75) for supervisor restart");
+          process.exit(75); // EX_TEMPFAIL：supervisor 应重启
+        }
+      }
     }
-    await new Promise((r) => setTimeout(r, backoff));
-    backoff = Math.min(backoff * 2, 30000);
+    // 0.5x..1.0x 抖动：避免多节点同步重连打爆 registry
+    const jittered = Math.round(backoff * (0.5 + Math.random() * 0.5));
+    await new Promise((r) => setTimeout(r, jittered));
+    backoff = Math.min(Math.round(backoff * 2), 30000);
   }
 }
 

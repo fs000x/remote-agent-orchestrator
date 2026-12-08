@@ -258,20 +258,26 @@ export class RegistryServer {
     if (!node || node.sock === null) {
       throw new Error(`node ${nodeId} not connected`);
     }
-    try {
-      if (node.session) {
-        node.sock.write(JSON.stringify(node.session.send(obj)) + "\n");
-      } else {
-        node.sock.write(JSON.stringify(obj) + "\n");
-      }
-    } catch (err) {
-      // 写失败立即标记离线：否则 registry 认为在线、节点已断开，
-      // 两侧状态不一致（报告中的"派发后永久失效"类故障）。
+    const markDead = (why: unknown): never => {
       const deadSock = node.sock;
       node.sock = null;
       node.session = null;
-      try { deadSock.destroy(); } catch { /* already gone */ }
-      throw err instanceof Error ? err : new Error(String(err));
+      try { deadSock?.destroy(); } catch { /* already gone */ }
+      throw why instanceof Error ? why : new Error(String(why));
+    };
+    // socket.write() 对已关闭的对端不抛异常（返回 false + 异步 error 事件），
+    // 因此 try/catch 抓不到 EPIPE——必须显式检查 socket 状态。
+    // 写失败后由 handleConnection 的 error/close 处理器统一标记离线。
+    if (node.sock.destroyed || !node.sock.writable) {
+      markDead(new Error(`node ${nodeId} socket not writable`));
+    }
+    const payload = node.session
+      ? JSON.stringify(node.session.send(obj)) + "\n"
+      : JSON.stringify(obj) + "\n";
+    try {
+      node.sock.write(payload);
+    } catch (err) {
+      markDead(err);
     }
   }
 
@@ -560,10 +566,23 @@ export class RegistryServer {
     sock.on("close", () => {
       if (nodeId) {
         const node = this.nodes.get(nodeId);
-        if (node && node.sock === sock) node.sock = null; // offline, keep record
+        if (node && node.sock === sock) {
+          node.sock = null; // offline, keep record
+          node.session = null;
+        }
       }
     });
-    sock.on("error", () => { /* close will follow */ });
+    sock.on("error", () => {
+      // 异步写错误（EPIPE/ECONNRESET）：立即把节点标记离线，
+      // 不等 close 事件——否则 registry 与节点状态分叉。
+      if (nodeId) {
+        const node = this.nodes.get(nodeId);
+        if (node && node.sock === sock) {
+          node.sock = null;
+          node.session = null;
+        }
+      }
+    });
   }
 
   private handleAuthenticated(

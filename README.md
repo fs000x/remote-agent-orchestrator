@@ -5,9 +5,9 @@
 可审计。产品定位与边界见 [docs/PRODUCT.md](docs/PRODUCT.md)；
 从零部署到真机跑通见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
-- 当前版本：**1.1.5**（`src/version.ts` 为唯一版本来源；Python 实现已归档于
+- 当前版本：**1.1.6**（`src/version.ts` 为唯一版本来源；Python 实现已归档于
   `legacy/python-v0.11.1` 分支/tag，本仓库为 **Node.js / TypeScript 重写版**）
-- 测试：**162 个用例**（单元 / 编排 / 运行时进程 / 传输栈 / Noise_IK / 配对 /
+- 测试：**163 个用例**（单元 / 编排 / 运行时进程 / 传输栈 / Noise_IK / 配对 /
   Registry 路由）+ 真机 T1-T6 + T7（`scripts/device-verify.mjs`）
 - 许可：MIT
 - 仓库不变量（agents & contributors 必读）：[AGENTS.md](AGENTS.md)
@@ -121,7 +121,7 @@ docs/                        PRODUCT / DESIGN / DEPLOYMENT / TEST-POLICY / PROTO
 npm install
 npm run build          # tsc + 拷贝 runtime .mjs 到 dist
 npm test               # 137 用例（无外部网络）
-node scripts/device-verify.mjs [--device diablo-100] [--skip-claude]  # 真机 T1-T6
+node scripts/device-verify.mjs --device <device-id> [--skip-claude]  # 真机 T1-T6
 ```
 
 文档索引：[docs/PRODUCT.md](docs/PRODUCT.md)（定位/边界）·

@@ -279,12 +279,20 @@ cd ~ && claude -p "只回复两个字：成功"
 
 适合设备无法被 SSH 直达的场景。
 
-### 7.1 主控侧
+### 7.1 主控侧（独立 Registry 进程）
 
-节点主控内嵌在 `rao mcp` 中，随宿主会话启动（或手动 `rao mcp` 前台运行）。
-监听 `settings.masterPort`（默认 `9700`，绑 `0.0.0.0`）。
+> v1.1 起 Registry 是**独立服务端**（`rao registry`），不再内嵌在 `rao mcp` 中。
+> `rao mcp` 只承担 INITIATOR 职能（拨入 Registry）。
 
-取注册令牌：
+在本机或常开机器上启动：
+
+```bash
+rao registry --port 9700              # 节点链接（0.0.0.0）
+rao registry --port 9700 --web 9701   # 附带只读状态页（默认仅本机可访问）
+```
+
+`devices.json` 里 INITIATOR 通过 `settings.registry` 指向该端点（默认
+`127.0.0.1:9700`）。取管理/注册令牌：
 
 ```bash
 cat ~/.rao/master-token
@@ -349,6 +357,32 @@ rao-relay --port 9900          # join 后字节原样转发，永不解密
 
 中继只解析每连接第一行 join JSON；其后所有字节（含 Noise 握手与密文帧）
 在两端之间原样转发——中继运营者看不到任何明文。
+
+### 7.6 排障：后台进程网络被拦截（macOS 零信任/EDR）
+
+症状：节点注册成功，派发后报 `write EPIPE`，随后重连持续
+`EHOSTUNREACH`，且**同机独立进程** `ping`/`nc`/`net.connect` 全部正常，
+**该 daemon 派生的子进程**同样连不通（进程树级限制）。常见于企业零信任
+VPN / EDR 网络扩展对长期后台无 tty 进程回收网络授权。
+
+判定：
+
+```bash
+# daemon 报 EHOSTUNREACH 时，另开 shell 探测：
+node -e "const n=require('net').connect({host:'<master-ip>',port:9700});
+n.on('connect',()=>{console.log('REACHABLE');process.exit(0)});
+n.on('error',e=>{console.log('FAIL',e.code);process.exit(1)})"
+# REACHABLE 而 daemon 仍 EHOSTUNREACH → 进程级阻断
+```
+
+处置（按推荐顺序）：
+
+1. **前台/托管运行**（已验证可用）：macOS 用 launchd（`KeepAlive=true`）
+   或 `tmux`/`autossh` 保持前台语义；
+2. **可选自愈**：`RAO_LINK_SELFHEAL=1` 时，daemon 连续 8 次 connect 失败后
+   用**子进程**探测 master；若子进程通而本进程不通，以 `exit(75)` 退出，
+   由 supervisor 重启新进程（`RAO_LINK_SELFHEAL_FAILS` 可调阈值）；
+3. 向安全团队申请把 node 二进制加入网络策略白名单。
 
 > 节点模式下 `devices.json` 仍可对该设备做策略覆盖（workspace / 并发上限），
 > 手工条目优先于注册信息。

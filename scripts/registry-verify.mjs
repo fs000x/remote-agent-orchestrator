@@ -9,7 +9,7 @@
  *       → 再派发第二个 goal（证明链路未断、可复用）
  *
  * 用法：
- *   node scripts/registry-verify.mjs [--device diablo-100] [--port 9750]
+ *   node scripts/registry-verify.mjs --device <device-id> [--port 9750]
  *                                    [--idle-ms 30000] [--no-idle]
  * 依赖：config/devices.json 中该设备配置（SSH 密码认证）；设备已装 Node ≥ 18。
  */
@@ -38,7 +38,7 @@ function flag(name, dflt) {
   const v = argv[i + 1];
   return v && !v.startsWith("--") ? v : true;
 }
-const deviceId = flag("--device", "diablo-100");
+const deviceId = flag("--device");
 const PORT = Number(flag("--port", 9750));
 const idleMs = argv.includes("--no-idle") ? 0 : Number(flag("--idle-ms", 30000));
 

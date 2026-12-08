@@ -11,7 +11,8 @@
 | L3 运行时进程 | `tests/runtime_rda` / `tests/runtime_daemon` | 仅 127.0.0.1 | rda.mjs CLI wire、daemon TCP、桥、节点拨出 |
 | L4 传输栈 | `tests/transports` | 仅 127.0.0.1（真实 daemon 子进程） | LineStream/通道/ack 注入/MasterServer/TcpDaemon E2E |
 | L5 安全 | `tests/crypto-noise` / `tests/noise-link` / `tests/pairing` / `tests/relay` | 仅 127.0.0.1 | Noise_IK 握手/重放/篡改、配对、盲转发 |
-| L6 真机 | `scripts/device-verify.mjs` | **真实设备** | T1-T6：provision/echo/steer-skip/cancel/claude/报告 |
+| L6 真机（SSH） | `scripts/device-verify.mjs` | **真实设备** | T1-T6：provision/echo/steer-skip/cancel/claude/报告 |
+| L6 真机（跨机 Registry） | `scripts/registry-verify.mjs` | **真实网卡** | registry + 远程 executor + 本机 initiator；`--idle-ms` 静置后连续两次派发、零 `master link lost` |
 
 规则：
 
@@ -44,5 +45,5 @@
 
 ## 当前基线
 
-- 单元/集成：**137 个用例**（`npx vitest run` 全绿）。
-- 真机：T1-T6（`node scripts/device-verify.mjs`，diablo-100 验证通过）。
+- 单元/集成：**163 个用例**（`npx vitest run` 全绿）。
+- 真机：T1-T6（`node scripts/device-verify.mjs --device <id>`，目标设备验证通过）。

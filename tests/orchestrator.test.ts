@@ -259,7 +259,7 @@ async function mkOrch(opts: {
           id: "d1",
           host: "127.0.0.1",
           port: 22,
-          user: "diablo",
+          user: "tester",
           maxConcurrentGoals: 2,
           ...opts.deviceOver,
         },

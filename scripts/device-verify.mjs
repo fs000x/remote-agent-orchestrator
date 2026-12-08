@@ -3,7 +3,7 @@
  * Real-device verification (P3-c): run the T-series against a configured
  * device using the BUILT TypeScript stack (dist/).
  *
- *   node scripts/device-verify.mjs [--device diablo-100] [--skip-claude]
+ *   node scripts/device-verify.mjs --device <device-id> [--skip-claude]
  *
  * T1 provision (runtime upload + single-instance daemon restart)
  * T2 daemon-mode echo goal → collect(success)
@@ -27,7 +27,11 @@ const flag = (name) => {
   const i = args.indexOf(name);
   return i >= 0 ? args[i + 1] : undefined;
 };
-const deviceId = flag("--device") ?? "diablo-100";
+const deviceId = flag("--device");
+if (!deviceId) {
+  console.error("usage: node scripts/device-verify.mjs --device <device-id> [--skip-claude]");
+  process.exit(2);
+}
 const skipClaude = args.includes("--skip-claude");
 const dir = mkdtempSync(join(tmpdir(), "rao-verify-"));
 

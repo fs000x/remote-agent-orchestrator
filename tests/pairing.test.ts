@@ -82,7 +82,7 @@ describe("pairing v1", () => {
     // 3. the SAME key registers via Noise_IK — accepted
     const init = initiatorHandshake(
       deviceKey, masterStatic.pub, "rao-node-link|v1|node-9",
-      Buffer.from(JSON.stringify({ user: "diablo" })),
+      Buffer.from(JSON.stringify({ user: "tester" })),
     );
     const regReply = await new Promise<any>((resolve) => {
       const sock = connect({ host: "127.0.0.1", port });

@@ -86,10 +86,10 @@ describe("registry: node merge", () => {
       join(dir, "nodes.json"),
       JSON.stringify({
         "node-1": {
-          peer: "192.168.0.100",
+          peer: "192.0.2.10",
           capabilities: {
-            user: "diablo",
-            workspace: "/home/diablo/git500/zcode_prj",
+            user: "tester",
+            workspace: "/home/tester/project",
             maxConcurrentGoals: 3,
           },
         },
@@ -104,9 +104,9 @@ describe("registry: node merge", () => {
     const n = reg.get("node-1")!;
     expect(n.transport).toBe("node");
     expect(n.source).toBe("node");
-    expect(n.user).toBe("diablo");
+    expect(n.user).toBe("tester");
     expect(n.maxConcurrentGoals).toBe(3);
-    expect(n.host).toBe("192.168.0.100");
+    expect(n.host).toBe("192.0.2.10");
   });
 
   it("local entry wins on id collision; RAO_MERGE_NODES=0 opts out", async () => {
@@ -135,12 +135,12 @@ describe("registry: credentials + description", () => {
         id: "d1",
         host: "h",
         port: 22,
-        auth: { type: "password", password: "1" },
+        auth: { type: "password", password: "test-password" },
       },
     ]);
     const reg = new DeviceRegistry(path);
     await reg.reload();
-    expect(passwordOf(reg.require("d1"))).toBe("1");
+    expect(passwordOf(reg.require("d1"))).toBe("test-password");
   });
 
   it("describeAll: honest execution matrix (builtin is NOT an agent)", async () => {

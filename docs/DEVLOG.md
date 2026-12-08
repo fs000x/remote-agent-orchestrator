@@ -253,9 +253,9 @@
     （wait_file）桥被杀、事件断流；改为一次性 connect guard（Python
     settimeout(None) 对齐）。
   - claude backend spawn 参数重复 argv[0] → CLI 把二进制路径当 prompt；
-    修复后 HOSTNAME=diablo-pc 闭环验证通过。
+    修复后远端 hostname 闭环验证通过。
 - 测试：137 个用例（vitest，L1-L5 无外部网络）+ 真机 T1-T6
-  （scripts/device-verify.mjs，diablo-100 全绿）。
+  （scripts/device-verify.mjs，目标设备全绿）。
 
 ## v1.1.0 (2026-11-29) — 扁平模式（Registry / 两档角色）
 
@@ -357,3 +357,31 @@
   （> pong 超时）通过：零断链、两次 success。
 - 测试：162 用例（新增 link-heartbeat 3 例：无 pong 自愈、有 pong 不断链、
   status 快照）。
+
+## v1.1.6 (2026-12-08) — 跨机报告跟进：EPIPE 写语义、监听清理、自愈兜底
+
+报告结论：根因判定为 macOS 企业零信任/EDR 对**后台无 tty 进程树**的网络
+策略（前台/launchd 托管可用）。我们逐条核对后：
+
+- **§4.1 未采纳（证伪）**：报告称握手应答被 `session.send()` 加密、消耗
+  nonce。实际服务端路径中 `writeLine` 闭包引用的是 handleConnection 的
+  `session`，在 `onRegistered` 之前仍为 null——应答是明文 `{e,pl}`。新增
+  运行时断言：注册应答明文、registry 首条业务帧 `n=0` 且设备可解密
+  （`tests/noise-link.test.ts`），在当前代码上通过。
+- **§4.2 采纳**：`socket.write()` 对已关闭对端不抛异常（返回 false +
+  异步 error），v1.1.5 的 try/catch 抓不到 EPIPE。`sendToNode` 写前检查
+  `destroyed/writable`；socket error/close 处理器统一把节点离线并清 session。
+- **§4.3 采纳（可选开启）**：`RAO_LINK_SELFHEAL=1` 时，连续
+  `RAO_LINK_SELFHEAL_FAILS`（默认 8）次 connect 失败后，用**子进程**探测
+  master；子进程通而本进程不通 → 判定进程级阻断 → `exit(75)` 交由
+  supervisor 重启。
+- **§4.4 采纳**：`fail()` 先摘 rl/socket 监听再 destroy；连续失败 ≥3 次
+  退避下限 1s；重连加 0.5–1.0x 抖动；IPv4 字面量目标显式 `family:4`
+  （规避部分 macOS 双栈不回退）。
+- **文档**：DEPLOYMENT §7.1 更正为独立 `rao registry`（不再是内嵌）；
+  新增 §7.6「后台进程网络被拦截」判定/处置（含 launchd 与自愈开关）；
+  TEST-POLICY 增补跨机闸门。
+- **脱敏**：测试夹具/脚本/文档移除真实设备 IP、主机名、用户名、密码与
+  本机路径；脚本改为必须显式 `--device`，示例统一 `<device-id>`。
+- 验证：163 用例全绿；跨机闸门（20s 静置 + 连续两次派发）零断链；
+  SSH 模式 T1-T6 通过。
