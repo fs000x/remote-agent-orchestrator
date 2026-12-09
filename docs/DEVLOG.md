@@ -385,3 +385,25 @@
   本机路径；脚本改为必须显式 `--device`，示例统一 `<device-id>`。
 - 验证：163 用例全绿；跨机闸门（20s 静置 + 连续两次派发）零断链；
   SSH 模式 T1-T6 通过。
+
+## v1.1.7 (2026-12-09) — daemon 条件重启（修复派发互相击杀）
+
+- **问题**：`SshDaemonTransport.provision()` 在每次 openSession 前无条件
+  `pkill 'rda_daemon.mjs serve'`，而 daemon 是 goal 宿主——同设备派发第二个
+  goal 会杀掉第一个；重启 `rao mcp` 也会杀掉上一进程留在设备上的 goal。
+  起因是 v0.10 单实例保证（多实例堆积字段 bug）被放在了无条件执行位置，
+  且 `codeHash` 在 TS 侧从未被读取。
+- **修复**（采纳外部补丁 0001-daemon-conditional-restart）：
+  - 新增 `rda_daemon.mjs probe`：输出 alive/pid/codeHash/diskCodeHash；
+  - `provision()` 先 probe，仅 stale 文件 / 未运行 / codeHash 不符 /
+    `serve` 进程数 ≠ 1 时重启；健康单实例不重启；
+  - 单实例保证保留：pkill 模式改 `[r]da_daemon.mjs serve`（避免匹配自身
+    父 shell）、以 `pgrep | wc -l` 等 0 判"全停"（无 pgrep 回退 ping）、
+    超时升级 `pkill -9`；
+  - 同设备并发 provision 按 device.id 合并（单飞）。
+- 验证：175 用例（新增 12：restartReason/parseProbe/provision mock 三组 +
+  真实 daemon codeHash 与 `localHashes().__combined__` 一致性）；
+  真机 T1-T6 通过；并发双 goal 真机复验：**两个 goal 均 success，
+  daemon pid 未变（未重启）**。
+- 已知限制：代码确实更新时重启仍会杀掉运行中的 goal（升级代价，后续可
+  在重启前用 daemon `list` 检查并推迟/报错）。

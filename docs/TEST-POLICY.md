@@ -45,5 +45,5 @@
 
 ## 当前基线
 
-- 单元/集成：**163 个用例**（`npx vitest run` 全绿）。
+- 单元/集成：**175 个用例**（`npx vitest run` 全绿）。
 - 真机：T1-T6（`node scripts/device-verify.mjs --device <id>`，目标设备验证通过）。

@@ -810,6 +810,23 @@ export async function cmdPing() {
   return 1;
 }
 
+/* provision probe: one JSON line describing the live daemon, so the
+ * orchestrator can decide whether a restart is needed at all. codeHash is
+ * the in-memory code of the RUNNING daemon (written at serve time);
+ * diskCodeHash is what a restart would load now. Always exits 0. */
+export async function cmdProbe() {
+  const dj = loadDaemonJson();
+  const alive = dj ? await isAlive(dj) : false;
+  process.stdout.write(JSON.stringify({
+    type: "probe",
+    alive,
+    pid: alive ? (dj.pid ?? null) : null,
+    codeHash: alive ? (dj.codeHash ?? null) : null,
+    diskCodeHash: computeCodeHash(),
+  }) + "\n");
+  return 0;
+}
+
 export async function cmdInjectOne(goalId, payloadJson) {
   // control-plane: one-shot inject over a fresh local connection.
   // Prints the receipt JSON line; exit 0 only when queued == delivered.
@@ -1040,6 +1057,7 @@ export async function main(argv = process.argv.slice(2)) {
     return cmdStart(port, { master, nodeToken });
   }
   if (cmd === "ping") return cmdPing();
+  if (cmd === "probe") return cmdProbe();
   if (cmd === "stop") return cmdStop();
   if (cmd === "inject-one") {
     const goalId = flag("--goal-id");
@@ -1073,7 +1091,7 @@ export async function main(argv = process.argv.slice(2)) {
     return cmdPair(masterEndpoint, pairNodeId, pairCode);
   }
   process.stderr.write(
-    "usage: node rda_daemon.mjs [--home DIR] <serve|start|ping|stop|status-one|inject-one|client-bridge>\n");
+    "usage: node rda_daemon.mjs [--home DIR] <serve|start|ping|probe|stop|status-one|inject-one|client-bridge>\n");
   return 2;
 }
 

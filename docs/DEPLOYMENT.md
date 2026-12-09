@@ -407,9 +407,13 @@ n.on('error',e=>{console.log('FAIL',e.code);process.exit(1)})"
 
 ## 9. 运维与排障
 
-### 9.1 远端 daemon 单实例
+### 9.1 远端 daemon 单实例（条件重启）
 
-rao 在每次派发前会**确保只有一个 daemon 实例**（先停掉全部 `serve`，再启动一个）。
+rao 在派发前会探测 daemon（`rda_daemon.mjs probe`），**仅在以下情况重启**：
+运行时文件刚更新（stale）、daemon 未运行、运行中代码 hash 与本地不一致、
+或 `serve` 进程数 ≠ 1。**健康且单实例时不会重启**——daemon 是 goal 宿主，
+无条件重启会杀掉同设备上正在运行的 goal（v1.1.7 修复）。
+
 若手工操作导致多实例：
 
 ```bash

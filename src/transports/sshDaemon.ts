@@ -8,6 +8,12 @@
  * single-instance guarantee: kill ALL serve processes, then start exactly
  * one — multiple daemons of different versions made goal bridges randomly
  * attach to a stale engine (field bug).
+ *
+ * The restart is CONDITIONAL. The daemon hosts running goals, so
+ * restarting on every dispatch (as v0.10–v1.1.6 did) killed them. Restart
+ * only when files were re-deployed, the daemon is down, its in-memory
+ * codeHash differs from local, or the serve-process count is not 1 — the
+ * last check keeps the single-instance guarantee.
  */
 import { ErrorCode, RaoError, type DispatchedGoal } from "../protocol.js";
 import { passwordOf, type DeviceRecord } from "../devices.js";
@@ -15,9 +21,65 @@ import { connectClient, execOn, sshExec, type ClientChannel } from "./ssh2util.j
 import { DaemonChannelBase } from "./daemonChannel.js";
 import { GoalChannelBase } from "./channel.js";
 import type { Transport } from "../orchestrator.js";
-import { ensureRda } from "../provision.js";
+import { ensureRda, localHashes } from "../provision.js";
 
 const BRIDGE_COMMAND = "cd {rdaDir} && node rda_daemon.mjs client-bridge";
+
+/* `[r]da…` matches the daemon's argv but not the remote shell running
+ * pkill/pgrep, whose own command line contains the literal pattern
+ * (a bare pattern made pkill kill its parent shell). */
+const SERVE_PATTERN = "'[r]da_daemon.mjs serve'";
+const SERVE_COUNT =
+  `if command -v pgrep >/dev/null 2>&1; then ` +
+  `echo "serve_count=$(pgrep -f ${SERVE_PATTERN} | wc -l)"; ` +
+  `else echo serve_count=unknown; fi`;
+
+export function probeCommand(rdaDir: string): string {
+  return `cd ${rdaDir} && node rda_daemon.mjs probe; ${SERVE_COUNT}`;
+}
+
+export interface DaemonProbe {
+  alive: boolean;
+  codeHash: string | null;
+  /** number of `serve` processes; null when pgrep is unavailable */
+  serveCount: number | null;
+}
+
+export function parseServeCount(stdout: string): number | null {
+  const m = /serve_count=\s*(\d+)/.exec(stdout);
+  return m ? Number(m[1]) : null;
+}
+
+/** parse `probeCommand` output; unparseable output → treated as down */
+export function parseProbe(stdout: string): DaemonProbe {
+  let alive = false;
+  let codeHash: string | null = null;
+  for (const line of stdout.split("\n")) {
+    try {
+      const m = JSON.parse(line.trim());
+      if (m && m.type === "probe") {
+        alive = m.alive === true;
+        codeHash = typeof m.codeHash === "string" ? m.codeHash : null;
+      }
+    } catch { /* not the probe line */ }
+  }
+  return { alive, codeHash, serveCount: parseServeCount(stdout) };
+}
+
+/** null = keep the running daemon (and its goals); otherwise why to restart */
+export function restartReason(
+  probe: DaemonProbe,
+  localCombined: string,
+  stale: readonly string[],
+): string | null {
+  if (stale.length) return `runtime files updated: ${stale.join(",")}`;
+  if (!probe.alive) return "daemon not running";
+  if (probe.codeHash !== localCombined) return "daemon runs stale code";
+  if (probe.serveCount !== null && probe.serveCount !== 1) {
+    return `expected 1 serve process, found ${probe.serveCount}`;
+  }
+  return null;
+}
 
 export class SshDaemonChannel extends DaemonChannelBase {
   private client: import("ssh2").Client | null = null;
@@ -84,24 +146,62 @@ export class SshDaemonTransport implements Transport {
     return device.rdaDir || this.rdaDir;
   }
 
-  /** upload stale files + guarantee exactly one fresh daemon */
+  /** in-flight provision per device: concurrent dispatches to one device
+   *  share a single check/restart instead of racing pkill against start */
+  private readonly provisioning = new Map<string, Promise<unknown>>();
+
+  /** upload stale files; restart the daemon ONLY when it is down, runs
+   *  stale code, or more than one instance exists. The daemon hosts
+   *  running goals, so an unconditional restart kills them. */
   async provision(device: DeviceRecord): Promise<unknown> {
+    const inflight = this.provisioning.get(device.id);
+    if (inflight) return inflight;
+    const p = this.doProvision(device).finally(() => {
+      this.provisioning.delete(device.id);
+    });
+    this.provisioning.set(device.id, p);
+    return p;
+  }
+
+  private async doProvision(device: DeviceRecord): Promise<unknown> {
     const rd = this.devRdaDir(device);
     const r = await ensureRda(device, rd);
     if ("error" in r && r.error) {
       throw new RaoError(ErrorCode.HostOffline, `provision failed: ${r.error}`, true);
     }
-    // SINGLE-INSTANCE guarantee (see header)
-    await sshExec(
-      device,
-      "pkill -f 'rda_daemon.mjs serve' 2>/dev/null; true",
-      10000,
+    const { stdout } = await sshExec(device, probeCommand(rd), 15000);
+    const reason = restartReason(
+      parseProbe(stdout),
+      localHashes().__combined__ ?? "",
+      r.stale ?? [],
     );
+    if (reason === null) return { ...r, restarted: false };
+    await this.restartDaemon(device, rd);
+    return { ...r, restarted: true, restartReason: reason };
+  }
+
+  /** SINGLE-INSTANCE guarantee (see header): kill ALL serve processes,
+   *  wait until none is left, start exactly one, ping-verify. */
+  private async restartDaemon(device: DeviceRecord, rd: string): Promise<void> {
+    await sshExec(device, `pkill -f ${SERVE_PATTERN} 2>/dev/null; true`, 10000);
     const ping = `cd ${rd} && node rda_daemon.mjs ping`;
+    let gone = false;
     for (let i = 0; i < 15; i++) {
-      const { code } = await sshExec(device, ping, 10000);
-      if (code !== 0) break;
+      const { stdout } = await sshExec(device, SERVE_COUNT, 10000);
+      const n = parseServeCount(stdout);
+      if (n === 0) { gone = true; break; }
+      if (n === null) {
+        // no pgrep: fall back to "the recorded daemon stopped answering"
+        const { code } = await sshExec(device, ping, 10000);
+        if (code !== 0) { gone = true; break; }
+      }
       await new Promise((res) => setTimeout(res, 300));
+    }
+    if (!gone) {
+      // the v0.10 field bug: a daemon that ignores SIGTERM survives the
+      // restart and coexists with the new one; escalate
+      await sshExec(device, `pkill -9 -f ${SERVE_PATTERN} 2>/dev/null; true`, 10000);
+      await new Promise((res) => setTimeout(res, 500));
     }
     await sshExec(device, `cd ${rd} && node rda_daemon.mjs start`, 25000);
     let up = false;
@@ -113,7 +213,6 @@ export class SshDaemonTransport implements Transport {
     if (!up) {
       throw new RaoError(ErrorCode.HostOffline, "daemon failed to start", true);
     }
-    return r;
   }
 
   async ensureDaemon(device: DeviceRecord): Promise<boolean> {
