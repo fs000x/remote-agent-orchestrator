@@ -407,3 +407,33 @@
   daemon pid 未变（未重启）**。
 - 已知限制：代码确实更新时重启仍会杀掉运行中的 goal（升级代价，后续可
   在重启前用 daemon `list` 检查并推迟/报错）。
+
+## v1.1.8 (2026-12-11) — 根因更正（macOS 本地网络隐私）+ 测试沙箱护栏
+
+> 本条更正 v1.1.6 对 macOS 后台节点断链的根因判断。v1.1.6 条目为历史
+> 记录，保留原文，以本条为准。
+
+- **根因更正**：此前归因于"企业零信任/EDR 对后台无 tty 进程回收网络
+  授权"，**不正确**。真实根因是 macOS 15+ 的**本地网络隐私**
+  （Local Network Privacy，内核 NECP 执行，Apple TN3179）：
+  - 仅限制发往**同子网直连地址**的出站连接；经路由地址、回环、入站不受限；
+  - 自动放行 launchd **daemon**、root、Terminal/SSH 启动的命令行工具
+    **及其子进程**；**LaunchAgent 不在放行范围**；
+  - `start` 拉起的 daemon 在 SSH 会话退出后 2–3 秒内失去放行：已建立
+    socket 被置 defunct（写 `EPIPE`），新建连接 `EHOSTUNREACH`；子进程同受
+    限制，故 `RAO_LINK_SELFHEAL` 不会触发。
+  - `docs/DEPLOYMENT.md` §7.6 整节重写：NECP 内核日志判定（`/usr/bin/log`
+    全路径）、三种处置（同网段放行名单 / Registry 放路由可达地址 /
+    LaunchDaemon），明确 **不要用 LaunchAgent、tmux、nohup**。
+- **测试污染修复**：`tests/link-heartbeat.test.ts` 的 pong 用例未重定向
+  `RAO_STATE_DIR`，会读写开发机真实 `~/.rao`（master-token/nodes.json/
+  nodes-noise.json），本机 hostname 已配对时还会误报注册失败。已修；
+  并新增全局护栏 `tests/setup/sandbox-home.ts`（vitest `setupFiles`）：
+  每个测试文件独立临时 HOME、清除继承的 `RAO_STATE_DIR`，文件结束时若
+  沙箱出现 `.rao` 直接失败并列出文件——漏设者会在 CI 暴露而不是写坏开发机。
+  `tests/sandbox-home.test.ts` 自检护栏存在。
+- 有意未改：`src/runtime/rda_daemon.mjs` 内仍写着"企业零信任/EDR"的注释
+  ——改运行时字节会改变 `codeHash`，导致所有已部署设备下次派发时重启
+  daemon（v1.1.7 条件重启）；留待下一次本就要改运行时的版本顺手更正。
+- 验证：177 用例全绿；护栏对故意泄漏用例实测 EXIT=1 并给出定位信息；
+  真实 `~/.rao` 在测试前后逐字节不变；补丁不改运行时/wire，未跑真机闸门。

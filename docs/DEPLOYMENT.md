@@ -358,32 +358,67 @@ rao-relay --port 9900          # join 后字节原样转发，永不解密
 中继只解析每连接第一行 join JSON；其后所有字节（含 Noise 握手与密文帧）
 在两端之间原样转发——中继运营者看不到任何明文。
 
-### 7.6 排障：后台进程网络被拦截（macOS 零信任/EDR）
+### 7.6 排障：macOS 后台节点连不上同网段 Registry（本地网络隐私）
 
-症状：节点注册成功，派发后报 `write EPIPE`，随后重连持续
-`EHOSTUNREACH`，且**同机独立进程** `ping`/`nc`/`net.connect` 全部正常，
-**该 daemon 派生的子进程**同样连不通（进程树级限制）。常见于企业零信任
-VPN / EDR 网络扩展对长期后台无 tty 进程回收网络授权。
+**症状**：macOS 节点用 `start` 拉起后注册成功。启动它的 SSH 会话退出后，
+第一次写入报 `write EPIPE`，随后重连一直 `EHOSTUNREACH`；同机新开
+SSH 会话里的 `nc`/`node` 一切正常。daemon 派生的子进程同样连不通，所以
+`RAO_LINK_SELFHEAL` 不会触发。
 
-判定：
+**根因**：macOS 15+ 的「本地网络隐私」（Local Network Privacy，Apple
+[TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)），
+由内核 NECP 执行：
+
+- 受限的是发往「本地网络地址」的流量，即广播型接口（Wi-Fi / 以太网）上
+  **直连、不经路由器**的地址，外加组播/广播地址。对 TCP 只限制**出站**
+  连接；经网关路由的地址、回环、入站监听/接受都不受限。
+- 自动放行：launchd daemon（`/Library/LaunchDaemons`）、root 进程、从
+  Terminal 或 SSH 运行的命令行工具**及其子进程**。**launchd agent
+  （LaunchAgent）不在此列**。
+- `start` 拉起的 daemon 起初在 SSH 会话的放行范围内。实测会话退出后
+  2–3 秒内失效：已建立的 socket 被 NECP 置为 defunct（写入 `EPIPE`），
+  之后新建连接被拒（`EHOSTUNREACH`）。子进程同样被拒。
+
+**触发条件**：macOS 节点与 Registry/relay 在**同一子网**（直连）。Registry
+在经路由可达的地址时不受影响。
+
+**判定**：
 
 ```bash
-# daemon 报 EHOSTUNREACH 时，另开 shell 探测：
-node -e "const n=require('net').connect({host:'<master-ip>',port:9700});
-n.on('connect',()=>{console.log('REACHABLE');process.exit(0)});
-n.on('error',e=>{console.log('FAIL',e.code);process.exit(1)})"
-# REACHABLE 而 daemon 仍 EHOSTUNREACH → 进程级阻断
+# 1) 在 macOS 节点上查内核丢包原因（需本机登录或 SSH；zsh 内置了同名
+#    log 命令，务必写全路径 /usr/bin/log）：
+/usr/bin/log show --last 10m --style compact \
+  --predicate 'eventMessage CONTAINS "reason: NECP"' | grep node:
+# 出现 "tcp drop outgoing ... process: node:<pid> ... reason: NECP" → 本地网络隐私
+# 2) 对照：同网段目标失败、经路由的外网目标成功 → 同一结论
 ```
 
-处置（按推荐顺序）：
+**处置**（任选其一）：
 
-1. **前台/托管运行**（已验证可用）：macOS 用 launchd（`KeepAlive=true`）
-   或 `tmux`/`autossh` 保持前台语义；
-2. **可选自愈**：`RAO_LINK_SELFHEAL=1` 时，daemon 连续 8 次 connect 失败后
-   用**子进程**探测 master；若子进程通而本进程不通，以 `exit(75)` 退出，
-   由 supervisor 重启新进程（`RAO_LINK_SELFHEAL_FAILS` 可调阈值）；
-3. 向安全团队申请把 node 二进制加入网络策略白名单。
+1. **把 Registry 所在网段加入系统放行名单**（macOS 15.5+；需 sudo + 重启；
+   影响整机）。键按接口类型选：有线用 `AllowedEthernetLocalNetworkAddresses`，
+   Wi-Fi 用 `AllowedWiFiLocalNetworkAddresses`（`networksetup
+   -listallhardwareports` 查看接口类型）：
 
+   ```bash
+   # CIDR 必须覆盖 Registry 地址（按网段写，不要写成 /32）
+   sudo defaults write com.apple.network.local-network \
+     AllowedEthernetLocalNetworkAddresses -array "<registry-subnet>/<prefix>"
+   sudo reboot
+   ```
+
+   已实测：配置后后台节点脱离 SSH 会话持续工作，多轮 shell/claude 派发
+   零断链。换网络或 Registry 换网段要同步更新。
+2. **Registry 放到经路由可达的地址**（另一子网或公网 + relay，§7.5）。
+   macOS 侧无需任何配置。
+3. **安装为 LaunchDaemon**（`/Library/LaunchDaemons`，`UserName` 设为运行
+   用户，需 sudo）。按 TN3179 属自动放行；`UserName` 场景**尚未实测**。
+   **不要用 LaunchAgent**：TN3179 明确该豁免不适用于 launchd agent。
+   `tmux`/`nohup` 等脱离 SSH 会话的方式同样会失去放行（`nohup` 已实测）。
+
+> `RAO_LINK_SELFHEAL` 针对的是"子进程可达而本进程不可达"的进程级阻断；
+> 本地网络隐私对子进程同样生效，开启也不会触发，不能替代上述处置。
+>
 > 节点模式下 `devices.json` 仍可对该设备做策略覆盖（workspace / 并发上限），
 > 手工条目优先于注册信息。
 

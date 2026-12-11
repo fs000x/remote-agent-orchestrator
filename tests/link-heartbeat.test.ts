@@ -100,12 +100,20 @@ async function waitFor(
 }
 
 let dir: string;
+let savedStateDir: string | undefined;
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "rao-hb-"));
+  // RegistryServer（下方 pong 用例）在 constructor/register 时读写 RAO_STATE_DIR：
+  // master-token、nodes.json、nodes-noise.json。不重定向就会落进真实 ~/.rao
+  // （AGENTS.md §8），且本机 hostname 已配对时 plain register 被拒 → 用例误报。
+  savedStateDir = process.env.RAO_STATE_DIR;
+  process.env.RAO_STATE_DIR = dir;
 });
 
 afterEach(async () => {
+  if (savedStateDir === undefined) delete process.env.RAO_STATE_DIR;
+  else process.env.RAO_STATE_DIR = savedStateDir;
   await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 

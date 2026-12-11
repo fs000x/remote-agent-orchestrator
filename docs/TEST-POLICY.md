@@ -36,6 +36,10 @@
 ## 环境卫生（Windows 教训）
 
 - 所有状态目录走 `RAO_STATE_DIR`/HOME 重定向到 `mkdtemp`；用例结束恢复环境。
+  护栏：`tests/setup/sandbox-home.ts`（vitest `setupFiles`）为每个测试文件
+  设独立临时 HOME 并清掉继承的 `RAO_STATE_DIR`；文件结束时沙箱里出现
+  `.rao` 即判失败——漏设 `RAO_STATE_DIR` 的用例在 CI 直接暴露，不会写进
+  开发机真实 `~/.rao`，也不会因读到本机配对状态而误报。
 - `rm(recursive)` 统一带 `maxRetries/retryDelay`（异步落盘竞态 ENOTEMPTY）。
 - 跨平台命令用 `node -e "..."` 而非 shell 特有语法；`echo` 语义差异用
   `stdoutContains` 精确断言。
@@ -45,5 +49,5 @@
 
 ## 当前基线
 
-- 单元/集成：**175 个用例**（`npx vitest run` 全绿）。
+- 单元/集成：**177 个用例**（`npx vitest run` 全绿）。
 - 真机：T1-T6（`node scripts/device-verify.mjs --device <id>`，目标设备验证通过）。
