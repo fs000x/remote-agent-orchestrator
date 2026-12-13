@@ -59,6 +59,32 @@ export const LIMITS = {
   maxConnectionsPerIp: 32,
   /** daemon buffered events per goal */
   eventBuffer: 5_000,
+  /** node link: data frames one session may send before it must redial.
+   *  The Noise nonce is 32 bits; reusing one reuses a keystream. */
+  linkSendCounterMax: 2 ** 31,
+  /** link liveness: ping interval / no-pong deadline */
+  linkHeartbeatMs: 15_000,
+  linkPongTimeoutMs: 45_000,
+  /** consecutive failed connects before the link reports the server unreachable */
+  linkSelfHealFails: 8,
+  /** local ports (never drift; see DESIGN-V2 §5.2) */
+  localApiPort: 9730,
+  mcpHttpPort: 9731,
+  /** local HTTP request body cap */
+  httpBodyMax: 1024 * 1024,
+  /** a goal interrupted by a core restart gets this long to be re-attached */
+  recoveryBudgetMs: 600_000,
+  /** in-memory goal / DAG history: terminal entries kept this long, at most this many */
+  runsRetentionMs: 3_600_000,
+  runsMaxTerminal: 500,
+  /** operationId receipts: persisted, kept this long, at most this many */
+  ledgerMaxEntries: 10_000,
+  ledgerTtlMs: 86_400_000,
+  /** on-disk goal records (state/goals, state/exec) */
+  stateRetentionMs: 30 * 86_400_000,
+  stateMaxFiles: 2000,
+  /** default wait of remote_collect over a request/response transport */
+  collectDefaultWaitMs: 25_000,
 } as const;
 
 /* ------------------------------------------------------------------ *
@@ -99,6 +125,10 @@ export const ErrorCode = {
   // registry hardening (v1.1.9)
   GoalConflict: "GOAL_CONFLICT",
   NodeRevoked: "NODE_REVOKED",
+  // v2 core: local API and lifecycle
+  CoreDraining: "CORE_DRAINING",
+  LocalTokenInvalid: "LOCAL_TOKEN_INVALID",
+  OriginRejected: "ORIGIN_REJECTED",
   InternalError: "INTERNAL_ERROR",
 } as const;
 export type ErrorCodeValue = (typeof ErrorCode)[keyof typeof ErrorCode];
@@ -112,6 +142,7 @@ export const RETRYABLE = new Set<string>([
   ErrorCode.RpcTimeout,
   ErrorCode.RateLimited,
   ErrorCode.AgentBusy,
+  ErrorCode.CoreDraining,
 ]);
 
 export class RaoError extends Error {
