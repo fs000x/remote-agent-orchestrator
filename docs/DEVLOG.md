@@ -438,11 +438,9 @@
 - 验证：177 用例全绿；护栏对故意泄漏用例实测 EXIT=1 并给出定位信息；
   真实 `~/.rao` 在测试前后逐字节不变；补丁不改运行时/wire，未跑真机闸门。
 
-## v1.1.9 P0 (2026-12-13，未发版) — 加固补丁（分支 `feature/v1.1.9-p0-hardening`）
+## v1.1.9 (2026-12-13) — 加固补丁：Registry / 链路 / 进程树
 
-> 方案见 `docs/DESIGN-V2.md` §19（P0 清单）。本条只覆盖 P0；P1–P3 未开始。
-> **`RAO_VERSION` 仍是 1.1.8**：改了运行时与 Registry，发版前必须改版本并重跑
-> L6 两项真机闸门（AGENTS.md §1）。
+> 方案见 `docs/DESIGN-V2.md` §19（P0 清单）。本条只覆盖 P0；P1–P3 见后续条目。
 
 ### Registry（`src/registry/server.ts`，wire 向后兼容，未升主版本）
 
@@ -480,8 +478,7 @@
 - 不再无限等 `close`：以 `exit` + 1 秒宽限结算。`server &` 这类留下后台进程的
   步骤原先会卡到超时、超时之后也卡住。
 - cancel 现在会打断正在运行的 shell 步骤（原先要等步骤自己结束或超时）。
-- **未验证**：POSIX 分支（进程组）只在这台 Windows 机器上跑过 Windows 分支，
-  需在 macOS / Linux 上跑一遍（方案 V0-4）。
+- POSIX 分支（进程组）在 Ubuntu 20.04 上实测通过；**macOS 仍未验证**。
 
 ### 实现中发现的、方案里写错或没写到的
 
@@ -498,7 +495,7 @@
   被新用例抓到（36 KiB 的注册行分多段到达，换行符在最后一段里）。
 - 既有缺陷，**未修**：Windows 上步骤命令以引号开头会失败（`cmd /d /s /c` 的
   `/S` 吃掉首尾引号，`"C:\Program Files\..."` 被截成 `C:\Program`）。不在 P0
-  清单里，留到 P1 执行策略一并处理。
+  清单里，留到 P2 动引擎时一并修。
 - 既有局限，**未解决**：父进程先于超时退出时，Windows 上无法再按树定位孤儿
   进程（`taskkill /T` 只能从活着的根往下找），只是不再挂死。要彻底回收需要
   Job Object。
@@ -517,6 +514,16 @@
 
 ### 验证
 
-- 208 用例全绿（177 → 208，新增 `tests/client-heartbeat.test.ts`）；类型检查与
-  构建通过；11 个涉及时序的测试文件连跑 3 遍稳定。
-- 真机闸门**未跑**。
+- Windows：209 用例全绿（177 → 209，新增 `tests/client-heartbeat.test.ts`）；
+  类型检查与构建通过；11 个涉及时序的测试文件连跑 3 遍稳定。
+- Linux（Ubuntu 20.04，Node 20.20）：同一套 209 用例全绿，其中包括进程树的
+  4 个用例——POSIX 进程组回收在真实 Linux 上生效（方案 V0-4 的 Linux 部分）。
+- 真机闸门（设备 `diablo-100`，Linux）：
+  - `scripts/device-verify.mjs` T1–T4、T6 通过（T5 需要 `claude`，设备上没有，
+    跳过）。T1 把新运行时部署上去并重启了 daemon。
+  - `scripts/registry-verify.mjs` 通过：Linux 执行端经 Noise_IK 拨入 Windows 上的
+    Registry，静置 30 秒后连派两个 goal 都成功，`master link lost` 为 0。
+- 真机闸门抓到一个问题并已修（`b4f3956`）：握手前超时的定时器只在注册成功时
+  清除，一次性配对连接关闭后 10 秒照样触发，打出 4 条「no register」误报日志。
+  现在连接关闭即清除。
+- **未验证**：macOS 上的任何行为（没有设备）。

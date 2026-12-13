@@ -1,7 +1,8 @@
 # RAO v2 架构方案：常驻 core + Web UI（修订版）
 
-> 状态：**方案。P0 已实现（分支 `feature/v1.1.9-p0-hardening`，未发版、未跑真机
-> 闸门）；P1–P3 未开始。**　目标版本：**v2.0.0**　起草：2026-12-13
+> 状态：**方案。P0 已完成并作为 v1.1.9 提交（分支
+> `feature/v1.1.9-p0-hardening`；Windows 与 Linux 全量用例、Linux 真机闸门通过）；
+> P1–P3 未开始。**　目标版本：**v2.0.0**　起草：2026-12-13
 >
 > 本文是同日初版的修订版。改动来自对初版的可行性评审：补上 Windows，把 server
 > 做成可独立部署的形态，并把评审发现的问题逐条落成设计。goal 语义与事件模型
@@ -28,7 +29,7 @@
 | relay | 未交代去留 | 保留 | §16 |
 | AGENTS.md 修订 | 只列了 5 处 | 逐条对照后的完整修订表，补上 7 处没列的冲突 | §17 |
 | 配置与分发 | YAML 配置，前端栈未定 | JSON 配置；前端定为 Vite + Preact；不提供官方 Docker 镜像 | §10.4 §12 §14.4 |
-| P0 实施 | — | 九项全部实现，208 用例全绿；未发版、未跑真机闸门；POSIX 进程树待实测；与本文不一致处以 §19.2 为准 | §19.2 |
+| P0 实施 | — | 九项全部实现并作为 v1.1.9 提交；209 用例在 Windows 与 Linux 上全绿；Linux 真机闸门通过；macOS 未验证；与本文不一致处以 §19.2 为准 | §19.2 |
 
 ---
 
@@ -759,8 +760,9 @@ Vite + Preact + TypeScript（D17）。
 
 **P0 实施结果（v1.1.9，详见 §19.2）**：
 
-- 已按上面三条实现。Windows 分支有 4 个用例在 win32 上通过；POSIX 分支只在
-  Windows 机器上写了、没跑过，V0-4 仍然欠着。
+- 已按上面三条实现。Windows 分支有 4 个用例在 win32 上通过；POSIX 分支在同一组
+  用例里于 Ubuntu 20.04 通过，cancel 那条也在 Linux 真机闸门（T4）里生效。
+  macOS 没有设备，没跑过。
 - cancel 现在会打断正在运行的 shell 步骤。v1.1.8 里 cancel 只在步骤之间生效，
   正在跑的步骤要等它自己结束或超时。实现是 `runShell` 加 `abort()` 钩子，引擎
   一收到 cancel 注入就置位，200 毫秒内整树终止。
@@ -1388,17 +1390,21 @@ P0 的内容，括号内是 §1 的问题编号：
 | V0-1 | macOS LaunchDaemon（`UserName`） | 用现有 `rda_daemon.mjs serve` 写一个 plist 并安装；关闭全部 SSH 会话 | 10 分钟内链路零断开；记录 PATH、`claude`、`git`、`node` 的解析结果、`~/Documents` 下的 workspace 是否可读写 |
 | V0-2 | Windows 任务计划 | 注册一个临时任务跑 `rao core`，或等价的长驻脚本 | 无控制台窗口；进程崩溃后按策略重启，正常退出与手动 End Task 后不重启；`ExecutionTimeLimit` 与电池设置生效；确认普通用户能否创建登录时任务 |
 | V0-3 | MCP 宿主的回环 HTTP | ZCode 与 Claude Code 各连一次 `http://127.0.0.1:9731/mcp` | 两个宿主都接受非 TLS 的回环地址；测出默认请求超时，校准 §9.2 的 25 秒 |
-| V0-4 | POSIX 进程树 | Linux 与 macOS 上跑带管道的步骤并令其超时 | 进程组方案下无孤儿进程，`close` 正常触发 |
+| V0-4 | POSIX 进程树 | Linux 与 macOS 上跑带管道的步骤并令其超时 | 进程组方案下无孤儿进程，`close` 正常触发。**Linux 已通过**（2026-12-13，`tests/runtime_rda.test.ts` 全量 + 真机 T4）；macOS 待做 |
 | V0-5 | Windows 无头账户 | 以「启动时加指定账户」运行 core | `%USERPROFILE%` 与状态目录可访问 |
 
 V0-1 的结果决定 §13.3 的默认形态，V0-2 决定 §13.4 的窗口处理方式。
-V0-4 现在可以直接跑：P0 已经带上进程组的实现和用例，在 macOS / Linux 上跑
-`tests/runtime_rda.test.ts` 即可（本机是 Windows，只验证了 Windows 分支）。
+V0-4 的 Linux 部分已了结：P0 带上了进程组的实现和用例，在 Ubuntu 20.04 上
+`tests/runtime_rda.test.ts` 18 个用例全过，真机闸门 T4（cancel）也走的就是这条
+路径。macOS 部分仍欠着，有机器时跑同一个文件即可。
 
 ### 19.2 P0 实施记录（2026-12-13）
 
-分支 `feature/v1.1.9-p0-hardening`，未提交、未发版，`RAO_VERSION` 仍是 1.1.8。
-208 个用例全绿（177 → 208），类型检查与构建通过。**真机闸门没有跑。**
+P0 作为 v1.1.9 提交在分支 `feature/v1.1.9-p0-hardening`（`9565622` 实现、
+`b4f3956` 跟进修复、随后发版提交）。209 个用例在 Windows 与 Linux 上全绿，类型
+检查与构建通过。真机闸门（Linux 设备 `diablo-100`）：`device-verify.mjs`
+T1–T4、T6 通过（T5 需要 `claude`，设备上没有）；`registry-verify.mjs` 通过，
+静置 30 秒后连派两个 goal 成功、链路零断开。**macOS 上什么都没跑过。**
 
 | 项 | 结果 | 与计划的出入 |
 |---|---|---|
@@ -1409,7 +1415,7 @@ V0-4 现在可以直接跑：P0 已经带上进程组的实现和用例，在 ma
 | 5 行上限 | Registry 与 daemon 本地端口：注册前 32 KiB、注册后 1 MiB；relay 补上整行检查 | 不是 64 KB（§6.6 已更正）；relay 原本就有 4096 字节上限，缺的只是检查形态 |
 | 6 握手前超时、连接数上限 | 10 秒、全局 1024、单 IP 32 | 没有加确认超时：旧 daemon 要 15 秒才发首帧（§6.6） |
 | 7 确认后替换 | 第一帧合法数据帧即确认；重放的握手顶不掉在线链路，有用例 | |
-| 8 进程树 | Windows 分支 4 个用例在 win32 上通过；cancel 能打断运行中的步骤 | POSIX 分支没跑过（V0-4）；父进程先退出后的孤儿回收不了（§11.4） |
+| 8 进程树 | Windows 与 Linux 上各有 4 个用例通过；cancel 能打断运行中的步骤 | 父进程先退出后的孤儿回收不了（§11.4）；macOS 未验证 |
 | 9 发起端心跳 | 注册即 ping，之后 15 秒一次，45 秒没有 pong 重拨；daemon 改为注册即 ping | `linkAlive()` 改为收到第一个 pong 之后才为真 |
 
 实施中发现、要带进后面阶段的：
@@ -1426,10 +1432,11 @@ V0-4 现在可以直接跑：P0 已经带上进程组的实现和用例，在 ma
 - 混布：v1.1.8 的 daemon 对上新 Registry，每次重连后头 15 秒不可路由；节点
   模式不自动下发运行时，设备要手工更新 `src/runtime/*.mjs`。其余方向没有影响。
 - 升级后 `rao pair` 只能在 Registry 所在机器上执行。
+- 真机闸门抓到的：握手前超时的定时器只在注册成功时清除，一次性配对连接
+  关闭后 10 秒照样触发并打误报日志。已改成连接关闭即清除（`b4f3956`）。
 
-没有做的：AGENTS.md 按计划不动；真机闸门（L6 两项）没有跑；版本号没有改。
-发版前的顺序：在 macOS 与 Linux 上各跑一遍全量用例（顺带了结 V0-4）→ 改版本
-→ 真机 T1–T6 与 `registry-verify.mjs`。
+仍然欠着的：macOS 上的一切；Windows 引号开头的步骤命令（P2）；Job Object
+（§11.6）。AGENTS.md 按计划没动。
 
 ---
 
@@ -1445,7 +1452,7 @@ V0-4 现在可以直接跑：P0 已经带上进程组的实现和用例，在 ma
 6. **本地面**：无 token、错 token、非回环 Host、非法 Origin 均被拒；MCP token 调不了配置接口。
 7. **MCP**：两个客户端并发，一方断开后另一方仍能取结果；`remote_collect` 在 25 秒内返回 `pending`。
 8. **执行策略**：六步校验各自命中对应错误码；符号链接逃逸、`/work-evil` 前缀、Windows 大小写与 junction、macOS `/tmp` 到 `/private/tmp` 都有用例；workspace 不存在被拒。
-9. **进程树回收**：带孙进程的步骤超时后整棵树退出，goal 进入终态；cancel 与 abort 同样；步骤进程先退出、后台进程仍占着管道时，结果在 1 秒宽限后结算。Windows 用例必须在 win32 上运行，POSIX 用例必须在 macOS 或 Linux 上运行（P0 只跑过前者）。
+9. **进程树回收**：带孙进程的步骤超时后整棵树退出，goal 进入终态；cancel 与 abort 同样；步骤进程先退出、后台进程仍占着管道时，结果在 1 秒宽限后结算。Windows 用例必须在 win32 上运行，POSIX 用例必须在 macOS 或 Linux 上运行（P0 在 Windows 与 Linux 上各跑过一遍，macOS 仍欠着）。
 10. **台账重建与去重**：server 重启后发起端用 `route-attach` 恢复进行中的 goal；非归属方的 attach 被拒；同一 goalId 重发不会在执行端重复执行。
 11. **重启恢复**：发起端 core 重启后进行中的 goal 恢复；执行端重启后发起端得到 `EXECUTOR_RESTARTED`。
 12. **状态清理**：各对象到达上限或 TTL 后被淘汰，磁盘记录不受影响。
@@ -1507,7 +1514,7 @@ V0-4 现在可以直接跑：P0 已经带上进程组的实现和用例，在 ma
 | Windows 上 `child.kill` 留下孙进程且 `close` 不触发；`taskkill /T /F` 可以回收 | 本机实验 | 已核实 |
 | `LIMITS.frameMax` 没有任何地方强制 | 全仓检索 | 已核实 |
 | relay 的 join 行早有 4096 字节上限，缺的只是整行检查 | 源码 + P0 用例 | 已核实 |
-| P0 的进程树回收在真实引擎里生效（超时、cancel、abort、后台进程占管道） | `tests/runtime_rda.test.ts` 在 win32 上通过 | 已核实，仅 Windows |
+| P0 的进程树回收在真实引擎里生效（超时、cancel、abort、后台进程占管道） | `tests/runtime_rda.test.ts` 在 win32 与 Ubuntu 20.04 上通过；Linux 真机 T4 | 已核实，Windows 与 Linux；macOS 未验证 |
 | `write()` 后立刻 `destroy()` 会丢最后一帧 | 按关闭时带未读数据则发 RST 的 TCP 语义推断 | 未实测；修法（`end()` 加兜底）无害，已采用 |
 | `goal_snapshot` 很容易超过 64 KB | 按事件结构估算（每个 `step_result` 带 400 字符的 stdout / stderr 尾部，再乘 base64 的 1.37 倍） | 估算，未实测；已按 1 MiB 实现 |
 | Windows 上以引号开头的步骤命令失败 | 本机复现 | 已核实，未修，排进 P2 |
@@ -1515,6 +1522,6 @@ V0-4 现在可以直接跑：P0 已经带上进程组的实现和用例，在 ma
 | LaunchDaemon（`UserName`）能否通过本地网络隐私检查 | — | 待实测，V0-1 |
 | LaunchDaemon 下的 PATH 与受保护目录 | 按 macOS 的一般行为 | 待实测，V0-1 |
 | 任务计划的默认上限、电池设置、`conhost --headless`、普通用户创建登录时任务 | 按任务计划文档 | 待实测，V0-2 |
-| POSIX 组合命令超时后的孤儿进程 | 按 Node 语义推断 | 待实测，V0-4 |
+| POSIX 组合命令超时后的孤儿进程 | 按 Node 语义推断；P0 用例与真机 T4 | Linux 已核实（V0-4）；macOS 待实测 |
 | 宿主是否接受非 TLS 的回环 MCP 地址及其超时 | — | 待实测，V0-3 |
 | Windows 无头账户下的 profile 访问 | — | 待实测，V0-5 |

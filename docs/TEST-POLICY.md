@@ -68,9 +68,8 @@
 
 ## 当前基线
 
-- 单元/集成：**208 个用例**（`npx vitest run` 全绿；v1.1.9 P0 在 177 的基础上
-  新增 31 个）。
+- 单元/集成：**209 个用例**（`npx vitest run` 全绿；v1.1.9 在 177 的基础上新增
+  32 个）。Windows 与 Linux（Ubuntu 20.04）上都跑过全量。
 - 真机：T1-T6（`node scripts/device-verify.mjs --device <id>`，目标设备验证通过）。
-  v1.1.9 P0 改了运行时（`rda.mjs` / `rda_daemon.mjs`）与 Registry，发布前必须
-  重跑 L6 两项；进程树的 POSIX 分支与心跳/确认语义的真机表现都还没有在
-  macOS / Linux 上验证过。
+  v1.1.9 的两项 L6 都在 Linux 设备上跑过并通过（T5 因设备没有 `claude` 跳过）。
+  **macOS 上没有跑过任何用例**，也没有 macOS 真机。
