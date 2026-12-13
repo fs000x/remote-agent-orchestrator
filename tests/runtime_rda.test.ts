@@ -5,29 +5,36 @@
  * GoalEngine directly with a captured sink.
  */
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { GoalEngine, EXIT_TIMEOUT } from "../src/runtime/rda.mjs";
+import { GoalEngine, EXIT_TIMEOUT, runShell } from "../src/runtime/rda.mjs";
 
 const RDA_PATH = fileURLToPath(new URL("../src/runtime/rda.mjs", import.meta.url));
 
 /* ---------------- helpers ---------------- */
 
-export interface Inject { afterMs: number; line: string }
+/** `afterMs` is either a delay or a promise that resolves when the injection
+ *  should go out (e.g. once a file the goal creates appears) */
+export interface Inject { afterMs: number | Promise<unknown>; line: string }
 
 function runRda(
   goal: unknown,
   injections: Inject[] = [],
-): Promise<{ events: any[]; exitCode: number | null }> {
+): Promise<{ events: any[]; stamps: number[]; exitCode: number | null }> {
+  const t0 = Date.now();
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [RDA_PATH, "run-goal"], {
       stdio: ["pipe", "pipe", "pipe"],
     });
     const events: any[] = [];
+    /** when each event was received (ms since start) */
+    const stamps: number[] = [];
     const timers: NodeJS.Timeout[] = [];
+    let closed = false;
     let buf = "";
     child.stdout!.on("data", (c) => {
       buf += c.toString("utf8");
@@ -37,18 +44,28 @@ function runRda(
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line) continue;
-        try { events.push(JSON.parse(line)); } catch { /* drop */ }
+        try {
+          events.push(JSON.parse(line));
+          stamps.push(Date.now() - t0);
+        } catch { /* drop */ }
       }
     });
     child.stdin!.write(JSON.stringify(goal) + "\n");
+    const fire = (inj: Inject): void => {
+      if (closed || !child.stdin!.writable) return;
+      child.stdin!.write(inj.line + "\n");
+    };
     for (const inj of injections) {
-      timers.push(setTimeout(() => {
-        if (child.stdin!.writable) child.stdin!.write(inj.line + "\n");
-      }, inj.afterMs));
+      if (typeof inj.afterMs === "number") {
+        timers.push(setTimeout(() => fire(inj), inj.afterMs));
+      } else {
+        void Promise.resolve(inj.afterMs).then(() => fire(inj));
+      }
     }
     child.on("close", (code) => {
+      closed = true;
       for (const t of timers) clearTimeout(t);
-      resolve({ events, exitCode: code });
+      resolve({ events, stamps, exitCode: code });
     });
   });
 }
@@ -339,4 +356,156 @@ describe("GoalEngine embedded", () => {
     expect(res.status).toBe("timeout");
     expect(res.summary).toBe("goal deadline exceeded");
   });
+});
+
+/* ---------------- process tree reclamation (v1.1.9 P0-8) ---------------- */
+
+const sleepMs = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+async function waitUntil(pred: () => boolean, ms: number, what: string): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!pred() && Date.now() < deadline) await sleepMs(50);
+  expect(pred(), what).toBe(true);
+}
+
+/** signal 0 = existence probe (ESRCH when the pid is gone) */
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** A script for the step to run: it starts a grandchild that inherits the
+ *  step's stdout/stderr pipes, publishes the grandchild's pid, then blocks.
+ *  While that grandchild lives, the engine's `close` event cannot fire — the
+ *  situation in which a timed-out step used to hang the whole goal. The
+ *  grandchild has a self-exit so a failing test never strands a process. */
+async function writeSpawner(dir: string, name: string): Promise<string> {
+  const file = join(dir, name);
+  await writeFile(file, [
+    "const { spawn } = require('node:child_process');",
+    "const { writeFileSync } = require('node:fs');",
+    "const gc = spawn(process.execPath,",
+    "  ['-e', 'setTimeout(() => process.exit(0), 60000)'],",
+    "  { stdio: ['ignore', process.stdout, process.stderr], windowsHide: true });",
+    "writeFileSync(process.argv[2], String(gc.pid));",
+    "setInterval(() => {}, 1000);",
+    "",
+  ].join("\n"));
+  return file;
+}
+
+async function grandchildPid(pidFile: string): Promise<number> {
+  const raw = await readFile(pidFile, "utf8");
+  expect(raw.trim()).toMatch(/^\d+$/);
+  return Number(raw.trim());
+}
+
+describe("process tree reclamation", () => {
+  it("a timed-out step takes its whole tree with it: no orphan, goal reaches a terminal state", async () => {
+    const pidFile = join(dir, "gc.pid");
+    const script = await writeSpawner(dir, "spawner.cjs");
+    const t0 = Date.now();
+    const { events, exitCode } = await runRda(mkGoal({
+      constraints: { timeoutMs: 30000, stepTimeoutMs: 1500 },
+      plan: {
+        planner: "main-agent",
+        steps: [{
+          id: "s1", type: "shell",
+          command: `node "${script}" "${pidFile}"`,
+        }],
+      },
+    }));
+    // before: close never fired (the grandchild held the pipes) → no result at all
+    const elapsed = Date.now() - t0;
+    expect(resultOf(events)?.status).toBe("failed");
+    expect(events.find((e) => e.kind === "step_result")?.data.reason).toBe("step timeout");
+    expect(exitCode).toBe(0); // exit code only signals timeout/cancel
+    expect(elapsed).toBeLessThan(12000);
+
+    const pid = await grandchildPid(pidFile);
+    await waitUntil(() => !isAlive(pid), 5000, "grandchild reclaimed");
+  }, 40000);
+
+  it("cancel during a running step terminates the tree instead of waiting the step out", async () => {
+    const pidFile = join(dir, "gc.pid");
+    const script = await writeSpawner(dir, "spawner.cjs");
+    const t0 = Date.now();
+    const pidKnown = (async () => {
+      await waitUntil(() => existsSync(pidFile), 15000, "grandchild started");
+      return grandchildPid(pidFile);
+    })();
+    const { events, exitCode } = await runRda(mkGoal({
+      constraints: { timeoutMs: 60000, stepTimeoutMs: 60000 },
+      plan: {
+        planner: "main-agent",
+        steps: [{
+          id: "s1", type: "shell",
+          command: `node "${script}" "${pidFile}"`,
+        }],
+      },
+    }), [{
+      // cancel only once the grandchild exists, whatever the machine's speed
+      afterMs: pidKnown,
+      line: JSON.stringify({ type: "cancel", reason: "test" }),
+    }]);
+    const elapsed = Date.now() - t0;
+    expect(resultOf(events)?.status).toBe("cancelled");
+    expect(exitCode).toBe(4);
+    expect(elapsed).toBeLessThan(20000); // the step's own timeout is 60s
+
+    const pid = await pidKnown;
+    await waitUntil(() => !isAlive(pid), 5000, "grandchild reclaimed");
+  }, 50000);
+
+  it("runShell: abort() terminates the whole tree and reports it", async () => {
+    const pidFile = join(dir, "gc.pid");
+    const script = await writeSpawner(dir, "spawner.cjs");
+    const t0 = Date.now();
+    const res = await runShell(`node "${script}" "${pidFile}"`, {
+      timeoutMs: 60000,
+      abort: () => existsSync(pidFile),
+    });
+    expect(res.aborted).toBe(true);
+    expect(res.timedOut).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(15000);
+    const pid = await grandchildPid(pidFile);
+    await waitUntil(() => !isAlive(pid), 5000, "grandchild reclaimed");
+  }, 40000);
+
+  it("a step that exits but leaves a background process holding its pipes is settled on exit, not on close", async () => {
+    // `server &` and friends: the shell is done, a descendant still owns
+    // stdout/stderr. Before: close never came while it lived, so the step hung
+    // until its timeout — and past it. Now the step is settled once the
+    // process has exited (plus a short grace for close).
+    const launcher = join(dir, "launcher.cjs");
+    await writeFile(launcher, [
+      "const { spawn } = require('node:child_process');",
+      "spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 8000)'],",
+      "  { stdio: ['ignore', process.stdout, process.stderr], detached: true, windowsHide: true });",
+      "process.exit(0);",
+      "",
+    ].join("\n"));
+    const { events, stamps, exitCode } = await runRda(mkGoal({
+      constraints: { timeoutMs: 30000, stepTimeoutMs: 30000 },
+      plan: {
+        planner: "main-agent",
+        steps: [{
+          id: "s1", type: "shell",
+          command: `node "${launcher}"`,
+          success: { exitCode: 0 },
+        }],
+      },
+    }));
+    expect(resultOf(events)?.status).toBe("success");
+    expect(exitCode).toBe(0);
+    // the result goes out about a second after the step's process exits; the
+    // background process lives for 8s and used to hold the step for all of it
+    const resultAt = stamps[events.findIndex((e) => e.kind === "result")];
+    expect(resultAt).toBeLessThan(6000);
+    expect(resultAt).toBeGreaterThan(900); // the grace path is what settled it
+  }, 40000);
 });

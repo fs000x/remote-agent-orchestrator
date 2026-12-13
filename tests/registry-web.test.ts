@@ -31,12 +31,26 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
-function regNode(nodeId: string): Promise<any> {
+/** 注册一个 execute 节点。默认在 `registered` 之后发一帧 ping——v1.1.9 起
+ *  已注册但没发过数据帧的连接是待确认状态，状态页显示离线。 */
+function regNode(
+  nodeId: string, opts: { confirm?: boolean } = {},
+): Promise<{ type: string; destroy: () => void }> {
   return new Promise((resolve) => {
     const sock = connect({ host: "127.0.0.1", port });
+    sock.on("error", () => {});
     const rl = require("node:readline").createInterface({ input: sock, terminal: false });
+    const done = (type: string) => resolve({ type, destroy: () => sock.destroy() });
+    rl.on("error", () => {});
     rl.on("line", (raw: string) => {
-      try { resolve(JSON.parse(raw)); } catch { /* skip */ }
+      let m: { type?: string };
+      try { m = JSON.parse(raw); } catch { return; }
+      if (m.type === "registered") {
+        if (opts.confirm === false) done("registered");
+        else sock.write(JSON.stringify({ cmd: "ping" }) + "\n");
+      } else if (m.type === "pong") {
+        done("pong"); // the registry answered on this link: it is live
+      }
     });
     sock.on("connect", () => {
       sock.write(JSON.stringify({
@@ -44,7 +58,7 @@ function regNode(nodeId: string): Promise<any> {
         roles: ["execute"],
       }) + "\n");
     });
-    setTimeout(() => resolve(null), 3000);
+    setTimeout(() => done("timeout"), 3000);
   });
 }
 
@@ -71,7 +85,7 @@ describe("registry web (read-only status page)", () => {
     expect(addr.address).toBe("127.0.0.1"); // 默认仅本机
 
     const exec = await regNode("node-exec");
-    expect(exec.type).toBe("registered");
+    expect(exec.type).toBe("pong"); // registered and confirmed on the link
 
     // 台账：先路由一条 goal（用 registry 的路由语义需要 initiate 节点；
     // 这里直接构造台账可见性的替代路径——route-goal 被拒也会留下 route-ack，
@@ -92,7 +106,19 @@ describe("registry web (read-only status page)", () => {
     expect(Array.isArray(status.body.goals)).toBe(true);
     // 明文不泄露：无 objective/plan 字段
     expect(JSON.stringify(status.body)).not.toContain("objective");
-    exec.destroy?.();
+    exec.destroy();
+  }, 15000);
+
+  it("a registered connection that has not carried a frame is shown offline", async () => {
+    const webPort = await registry.startWeb(0);
+    const silent = await regNode("node-silent", { confirm: false });
+    expect(silent.type).toBe("registered");
+    const status = await getJson(webPort, "/status");
+    // listed (the registry knows the node), but not routable
+    expect(status.body.nodes[0]).toMatchObject({
+      nodeId: "node-silent", roles: ["execute"], online: false,
+    });
+    silent.destroy();
   }, 15000);
 
   it("goal ledger appears in /status after a dispatch, and entries cap at 500", async () => {

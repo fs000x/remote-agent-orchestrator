@@ -11,7 +11,7 @@
 import { spawn } from "node:child_process";
 import { connect } from "node:net";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -87,13 +87,76 @@ describe("rao pair CLI (ESM regression)", () => {
     expect(r.out).toMatch(/配对码: \d{6}/);
     expect(r.code).toBe(0);
   }, 30000);
+
+  it("pair needs the admin token (the enrollment token is not an admin credential)", async () => {
+    if (!existsSync(CLI)) {
+      throw new Error("dist/cli.js missing — run `npm run build` before npm test");
+    }
+    // a state dir that holds the enrollment token but no admin token
+    const bare = join(dir, "no-admin");
+    await mkdir(bare, { recursive: true });
+    await writeFile(join(bare, "master-token"), registry.enrollmentToken + "\n");
+    const r = await run(process.execPath, [
+      CLI, "pair", "--node", "cli-node",
+      "--registry", `127.0.0.1:${port}`,
+    ], { RAO_STATE_DIR: bare });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("找不到管理令牌");
+    expect(r.out).not.toMatch(/配对码: \d{6}/);
+  }, 30000);
+
+  it("pair refuses a registry that is not on this machine", async () => {
+    if (!existsSync(CLI)) {
+      throw new Error("dist/cli.js missing — run `npm run build` before npm test");
+    }
+    const r = await run(process.execPath, [
+      CLI, "pair", "--node", "cli-node", "--registry", "10.0.0.5:9700",
+    ], { RAO_STATE_DIR: dir });
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("管理命令只能在 registry 所在机器上执行");
+  }, 30000);
+});
+
+describe("rao revoke CLI", () => {
+  const cli = (...args: string[]) => run(process.execPath, [
+    CLI, ...args, "--registry", `127.0.0.1:${port}`,
+  ], { RAO_STATE_DIR: dir });
+
+  it("revokes a paired node; --restore lets the same key back", async () => {
+    if (!existsSync(CLI)) {
+      throw new Error("dist/cli.js missing — run `npm run build` before npm test");
+    }
+    const pc = await adminDial({
+      cmd: "pair-create", adminToken: registry.adminToken,
+      nodeId: "cli-revoke", roles: ["execute"],
+    });
+    const paired = await adminDial({
+      cmd: "pair", code: pc.code, nodeId: "cli-revoke",
+      noisePub: x25519Generate().pub.toString("base64"),
+    });
+    expect(paired?.type).toBe("paired");
+
+    const rev = await cli("revoke", "cli-revoke");
+    expect(rev.code).toBe(0);
+    expect(rev.out).toContain("已撤销节点 cli-revoke");
+    expect(registry.isNodeRevoked("cli-revoke")).toBe(true);
+
+    const back = await cli("revoke", "cli-revoke", "--restore");
+    expect(back.code).toBe(0);
+    expect(registry.isNodeRevoked("cli-revoke")).toBe(false);
+
+    // nothing to revoke
+    const ghost = await cli("revoke", "no-such-node");
+    expect(ghost.code).toBe(1);
+    expect(ghost.out).toContain("撤销失败");
+  }, 30000);
 });
 
 describe("rda_daemon.mjs pair persists granted roles", () => {
   it("node-key.json carries roles from the pair response", async () => {
-    // 先由管理端铸造双角色配对码
+    // 先由管理端铸造双角色配对码（管理令牌，非注册令牌）
     const pc = await adminDial({
-      cmd: "pair-create", adminToken: registry.enrollmentToken,
+      cmd: "pair-create", adminToken: registry.adminToken,
       nodeId: "daemon-node", roles: ["execute", "initiate"],
     });
     expect(pc?.type).toBe("pair-code");

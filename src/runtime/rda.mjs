@@ -53,18 +53,64 @@ function shellInvocation(cmd) {
   return { file: "/bin/sh", args: ["-c", cmd], verbatim: false };
 }
 
+/* ------------------------------------------------------------------ *
+ * 进程树回收
+ *
+ * shell 步骤的子进程是 shell（cmd.exe /d /c 或 /bin/sh -c），真正干活的
+ * 是它的后代。只杀 shell 会留下孤儿；Windows 上更糟：cmd.exe /c node …
+ * 被杀后孙进程继续运行并持有继承来的 stdio 管道，子进程的 close 事件
+ * 永不到来，步骤超时之后整个 goal 挂死。
+ *   Windows: taskkill /PID <pid> /T /F（系统自带，按进程树终止）
+ *   POSIX:   spawn 时 detached（自成进程组），kill(-pid) 终止整组
+ * 父进程先于超时退出时，Windows 上无法再按树定位孤儿，所以也不无限等
+ * close：exit 之后只给一小段宽限。
+ * ------------------------------------------------------------------ */
+/** exit 之后等待 stdio 关闭的宽限（后代仍持有管道时 close 不会来） */
+const EXIT_GRACE_MS = 1000;
+/** 发出终止之后等待进程退出的上限（taskkill 不可用等的兜底） */
+const KILL_GRACE_MS = 5000;
+
+/** spawn 选项：POSIX 上让子进程自成进程组，之后才能整组回收。
+ *  （副作用：交互式终端的 Ctrl-C 不再传到步骤的子进程；引擎总是显式终止） */
+function treeSpawnOptions(extra = {}) {
+  return process.platform === "win32"
+    ? extra
+    : { ...extra, detached: true };
+}
+
+/** 终止 child 及其全部后代。幂等；child 已退出时静默返回。 */
+export function killTree(child) {
+  if (child.pid === undefined) return;
+  if (process.platform === "win32") {
+    // 树只能从还活着的根进程往下找：根已退出就无事可做（调用方不等 close）
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    // /T 连同子树；/F 强制（GUI 进程不会被 WM_CLOSE 劝退）
+    spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+      stdio: "ignore", windowsHide: true,
+    }).on("error", () => {
+      try { child.kill("SIGKILL"); } catch { /* gone */ }
+    });
+    return;
+  }
+  try {
+    process.kill(-child.pid, "SIGKILL"); // 负 pid = 整个进程组
+  } catch {
+    try { child.kill("SIGKILL"); } catch { /* gone */ }
+  }
+}
+
 export function runShell(cmd, opts = {}) {
-  const { cwd, timeoutMs = 120000, maxBuffer = 2 * 1024 * 1024 } = opts;
+  const { cwd, timeoutMs = 120000, maxBuffer = 2 * 1024 * 1024, abort } = opts;
   return new Promise((resolve) => {
     const sh = shellInvocation(cmd);
     let child;
     try {
-      child = spawn(sh.file, sh.args, {
+      child = spawn(sh.file, sh.args, treeSpawnOptions({
         cwd: cwd || undefined,
         stdio: ["ignore", "pipe", "pipe"], // DEVNULL stdin (B-series fix)
         windowsVerbatimArguments: sh.verbatim,
         windowsHide: true,
-      });
+      }));
     } catch (err) {
       resolve({ returncode: -1, stdout: "", stderr: String(err), timedOut: false });
       return;
@@ -79,20 +125,64 @@ export function runShell(cmd, opts = {}) {
     child.stdout?.on("data", (c) => { out = collect(out, c); });
     child.stderr?.on("data", (c) => { errb = collect(errb, c); });
     let timedOut = false;
-    const watcher = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
-    child.on("error", (err) => {
+    let aborted = false;
+    let settled = false;
+    let rc = null;
+    let exitGrace = null;
+    let killGrace = null;
+    let abortIv = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
       clearTimeout(watcher);
-      resolve({ returncode: -1, stdout: "", stderr: String(err), timedOut: false });
-    });
-    child.on("close", (code) => {
-      clearTimeout(watcher);
+      clearInterval(abortIv);
+      clearTimeout(exitGrace);
+      clearTimeout(killGrace);
+      // 结果已定：后代若还在往这两个管道写（后台进程），不再缓冲
+      child.stdout?.removeAllListeners("data");
+      child.stderr?.removeAllListeners("data");
       resolve({
-        returncode: code ?? -1,
+        returncode: rc ?? -1,
         stdout: out.toString("utf8") + (truncated ? "\n[truncated]" : ""),
         stderr: errb.toString("utf8"),
         timedOut,
+        aborted,
       });
+    };
+    let terminating = false;
+    const terminate = () => {
+      if (terminating) return; // the watcher and the abort poll may both fire
+      terminating = true;
+      killTree(child);
+      // 兜底：终止没能让进程退出（taskkill 不可用等）也不能挂死
+      killGrace = setTimeout(finish, KILL_GRACE_MS);
+    };
+    const watcher = setTimeout(() => { timedOut = true; terminate(); }, timeoutMs);
+    if (typeof abort === "function") {
+      // 取消不必等步骤自己结束或超时：abort() 一旦为真就整棵树终止
+      abortIv = setInterval(() => {
+        if (aborted || !abort()) return;
+        aborted = true;
+        terminate();
+      }, 200);
+      abortIv.unref?.();
+    }
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(watcher);
+      clearInterval(abortIv);
+      clearTimeout(exitGrace);
+      clearTimeout(killGrace);
+      resolve({ returncode: -1, stdout: "", stderr: String(err), timedOut: false, aborted: false });
     });
+    child.on("exit", (code) => {
+      rc = code;
+      // 后代可能仍在并持有 stdio 管道（后台进程继承了它们）：close 会一直
+      // 不到。进程已退出，结果就已定，不再久等。
+      exitGrace = setTimeout(finish, EXIT_GRACE_MS);
+    });
+    child.on("close", (code) => { rc = code ?? rc; finish(); });
   });
 }
 
@@ -140,6 +230,7 @@ export class GoalEngine {
     this.stateDir = opts.stateDir ?? join(homedir(), ".rao");
     this.injections = []; // drained by pollInjections(); feed via inject()
     this.cancelled = false;
+    this.cancelRequested = false; // a cancel is queued (not applied yet)
     this.timedOut = false;
     this.askResponses = new Map(); // askId -> answer payload
     this.steerNotes = [];          // free-text guidance, echoed in result
@@ -158,6 +249,9 @@ export class GoalEngine {
 
   /** programmatic injection feed (daemon mode / tests) */
   inject(obj) {
+    // cancel 立刻可见：运行中的 shell 步骤靠它整树中止，不必等到下一次
+    // pollInjections()（那要等步骤自己结束）
+    if (obj?.type === "cancel") this.cancelRequested = true;
     this.injections.push(obj);
   }
 
@@ -345,7 +439,9 @@ export class GoalEngine {
       const res = await runShell(cmd, {
         cwd: base,
         timeoutMs: timeoutS,
+        abort: () => this.cancelRequested,
       });
+      if (res.aborted) this.pollInjections(); // apply the queued cancel now
       if (res.timedOut) {
         attemptData.reason = "step timeout";
         return false;
@@ -462,11 +558,11 @@ export class GoalEngine {
     });
     let proc;
     try {
-      proc = spawn(claudeBin, cmd, {
+      proc = spawn(claudeBin, cmd, treeSpawnOptions({
         cwd,
         stdio: ["ignore", "pipe", "pipe"], // DEVNULL stdin
         windowsHide: true,
-      });
+      }));
     } catch (err) {
       this.emit(KIND_ERROR, { message: `claude spawn failed: ${err}`, fatal: true });
       return this.finish(ST_FAILED, "claude spawn failed");
@@ -478,18 +574,31 @@ export class GoalEngine {
       let final = null;
       let killed = false;
       let settled = false;
+      let exitGrace = null;
+      let killGrace = null;
       const done = () => {
         if (settled) return;
         settled = true;
         clearInterval(iv);
         clearTimeout(watcher);
+        clearTimeout(exitGrace);
+        clearTimeout(killGrace);
         resolve({ final, killed });
       };
-      const watcher = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
+      // claude CLI 自己还会起工具子进程：终止要连整棵树，否则它们持有
+      // 管道、close 永不到来
+      let terminating = false;
+      const terminate = () => {
+        if (terminating) return; // the deadline poll and the watcher may both fire
+        terminating = true;
+        killTree(proc);
+        killGrace = setTimeout(done, KILL_GRACE_MS); // 兜底：不挂死
+      };
+      const watcher = setTimeout(terminate, timeoutMs);
       const iv = setInterval(() => {
         if (!this.pollInjections() || this.cancelled) {
           killed = true;
-          proc.kill("SIGKILL");
+          terminate();
         }
       }, 500);
       proc.stdout?.on("data", (chunk) => {
@@ -517,6 +626,10 @@ export class GoalEngine {
         }
       });
       proc.on("error", () => { final = final ?? null; });
+      proc.on("exit", () => {
+        // 进程已退出即结果已定；后代若仍持有管道，close 不会来
+        exitGrace = setTimeout(done, EXIT_GRACE_MS);
+      });
       proc.on("close", () => done());
     });
 

@@ -83,6 +83,39 @@ describe("relay: join validation", () => {
     c.sock.destroy();
     relay.stop();
   });
+
+  it("caps the join line even when its newline arrives in the same write", async () => {
+    // the unterminated part used to be the only thing measured, so a complete
+    // oversized line slipped through whenever it arrived in one piece
+    const relay = await startRelay();
+    const port = (relay as unknown as { port: number }).port;
+    const c = await dial(port);
+    c.raw(JSON.stringify({
+      relay: "join", linkId: LINK, role: "master", token: TOKEN, pad: "x".repeat(8192),
+    }) + "\n");
+    await until(() => c.lines.length >= 1);
+    expect(c.lines[0]).toMatchObject({ relay: "error", message: "join line too large" });
+    expect(relay.linkCount()).toBe(0);
+    // a refused connection cannot talk its way in afterwards
+    c.raw(joinLine("master") + "\n");
+    await new Promise((r) => setTimeout(r, 150));
+    expect(c.lines.filter((l) => l.relay === "joined")).toHaveLength(0);
+    expect(relay.linkCount()).toBe(0);
+    c.sock.destroy();
+    relay.stop();
+  }, 15000);
+
+  it("caps a join line that never ends (no newline)", async () => {
+    const relay = await startRelay();
+    const port = (relay as unknown as { port: number }).port;
+    const c = await dial(port);
+    c.raw("x".repeat(8192)); // way past JOIN_LINE_MAX, still no newline
+    await until(() => c.lines.length >= 1);
+    expect(c.lines[0]).toMatchObject({ relay: "error", message: "join line too large" });
+    expect(relay.linkCount()).toBe(0);
+    c.sock.destroy();
+    relay.stop();
+  }, 15000);
 });
 
 describe("relay: blind byte pipe", () => {

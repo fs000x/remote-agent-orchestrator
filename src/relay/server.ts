@@ -33,6 +33,8 @@ interface LinkEnd {
   sock: Socket;
   buf: string;
   joined: boolean;
+  /** the relay already refused this end: nothing it sends is parsed any more */
+  dead: boolean;
 }
 
 interface Link {
@@ -79,9 +81,9 @@ export class RelayServer {
 
   private handle(sock: Socket): void {
     sock.setNoDelay?.(true);
-    const end: LinkEnd = { sock, buf: "", joined: false };
+    const end: LinkEnd = { sock, buf: "", joined: false, dead: false };
     sock.on("data", (chunk: Buffer) => {
-      if (end.joined) return; // raw pipe mode: relay stays blind
+      if (end.joined || end.dead) return; // raw pipe mode: relay stays blind
       end.buf += chunk.toString("utf8");
       const nl = end.buf.indexOf("\n");
       if (nl < 0) {
@@ -92,6 +94,13 @@ export class RelayServer {
       }
       const line = end.buf.slice(0, nl).trim();
       end.buf = "";
+      // the completed line is checked on its own length: when the newline
+      // arrives together with the line there is never an unterminated part
+      // to catch it
+      if (line.length > JOIN_LINE_MAX) {
+        this.reject(end, "join line too large");
+        return;
+      }
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(line);
@@ -106,14 +115,24 @@ export class RelayServer {
   }
 
   private reject(end: LinkEnd, message: string): void {
+    // bookkeeping first, then the error frame and a FIN. destroy() right after
+    // write() can drop the frame — a close with unread inbound data (the rest
+    // of an oversized line) turns into a RST — so destroy is only the backstop.
+    end.dead = true;
+    end.buf = "";
+    this.detach(end);
     try {
       end.sock.write(JSON.stringify({ relay: "error", message }) + "\n");
+      end.sock.end();
     } catch { /* gone */ }
-    end.sock.destroy();
-    this.drop(end);
+    setTimeout(() => {
+      try { end.sock.destroy(); } catch { /* gone */ }
+    }, 1000).unref?.();
   }
 
-  private drop(end: LinkEnd): void {
+  /** release the link slot this end holds (closing its peer); does not
+   *  touch this end's socket */
+  private detach(end: LinkEnd): void {
     if (end.joined) {
       // find + clear our slot; close the peer so it reconnects
       for (const [linkId, link] of this.links) {
@@ -127,6 +146,10 @@ export class RelayServer {
         if (!link.master && !link.node) this.links.delete(linkId);
       }
     }
+  }
+
+  private drop(end: LinkEnd): void {
+    this.detach(end);
     try { end.sock.destroy(); } catch { /* gone */ }
   }
 

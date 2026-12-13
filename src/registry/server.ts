@@ -28,6 +28,13 @@
  *     {"cmd":"inject","goalId":...,"payload":{...},"ack":...}
  *     {"type":"event"/"goal_status"/"receipt"/"goal_accepted"/"attached"/"goal_snapshot", ...}
  *
+ * v1.1.9 hardening（wire 向后兼容）:
+ *   ① 注册 ≠ 上线：新连接要先用会话密钥发过一帧合法数据帧，才替换该 nodeId
+ *      的旧连接并计入在线目录（confirm）。重放的 ik1 没有会话密钥，走不到这一步。
+ *   ② 管理类一次性命令 pair-create / node-revoke / node-restore 只接受回环来源
+ *      + admin token（~/.rao/admin-token），不再与注册令牌共用。
+ *   ③ 按行读取带长度上限；未注册的连接有一次性握手前超时与连接数上限。
+ *
  * Ported/evolved from src/master.ts (v1.0.0 MasterServer).
  */
 import { createServer, type Server, type Socket } from "node:net";
@@ -36,9 +43,9 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { RAO_VERSION } from "../version.js";
-import { ErrorCode } from "../protocol.js";
+import { ErrorCode, LIMITS } from "../protocol.js";
+import { attachLineReader } from "../wire.js";
 import type { GoalChannel, Transport } from "../orchestrator.js";
 import type { DeviceRecord } from "../devices.js";
 import type { RegistryClient } from "./client.js";
@@ -50,7 +57,8 @@ export function raoStateDir(): string {
   return process.env.RAO_STATE_DIR || join(homedir(), ".rao");
 }
 
-/** legacy file name kept for compatibility (contains the admin/enroll token) */
+/** enrollment token file (legacy name kept for compatibility). Given to every
+ *  node — which is exactly why it must not authorize admin commands. */
 export function registryTokenPath(): string {
   return join(raoStateDir(), "master-token");
 }
@@ -64,8 +72,7 @@ export function registryNoiseEnrollPath(): string {
   return join(raoStateDir(), "nodes-noise.json");
 }
 
-export function ensureRegistryToken(): string {
-  const path = registryTokenPath();
+function ensureTokenFile(path: string): string {
   try {
     const token = readFileSync(path, "utf8").trim();
     if (token) return token;
@@ -77,6 +84,49 @@ export function ensureRegistryToken(): string {
     if (process.platform !== "win32") chmodSync(path, 0o600);
   } catch { /* ignore */ }
   return token;
+}
+
+export function ensureRegistryToken(): string {
+  return ensureTokenFile(registryTokenPath());
+}
+
+/** admin token file: authorizes pair-create / node-revoke / node-restore.
+ *  v1.1.9: split from the enrollment token, which every enrolled node holds. */
+export function registryAdminTokenPath(): string {
+  return join(raoStateDir(), "admin-token");
+}
+
+export function ensureAdminToken(): string {
+  return ensureTokenFile(registryAdminTokenPath());
+}
+
+/** Admin one-shots are only accepted from loopback. IPv4-mapped IPv6 peers
+ *  (::ffff:127.0.0.1) count as loopback. */
+export function isLoopbackAddress(addr: string | undefined): boolean {
+  if (!addr) return false;
+  const a = addr.startsWith("::ffff:") ? addr.slice(7) : addr;
+  return a === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(a);
+}
+
+/** per-IP accounting key: IPv4-mapped IPv6 peers count as their IPv4 address */
+function peerKey(addr: string): string {
+  return addr.startsWith("::ffff:") ? addr.slice(7) : addr;
+}
+
+/** Deliver a final frame and close the connection without a pre-auth guard:
+ *  stop reading (more of the rejected input may still be in flight), write,
+ *  then FIN. destroy() right after write() can drop the frame — a close with
+ *  unread inbound data turns into a RST — so destroy is only the backstop for
+ *  a peer that never hangs up. */
+function hangUp(sock: Socket, lastLine: string): void {
+  sock.pause();
+  try {
+    sock.write(lastLine);
+    sock.end();
+  } catch { /* peer gone */ }
+  setTimeout(() => {
+    try { sock.destroy(); } catch { /* already gone */ }
+  }, 1000).unref();
 }
 
 export const KNOWN_ROLES = ["execute", "initiate"] as const;
@@ -120,11 +170,19 @@ const MAX_LEDGER_ENTRIES = 500;
 interface PairingRecord {
   pub: string;   // base64
   roles: Role[];
+  /** denylist: a revoked identity cannot register until re-paired or restored */
+  revoked?: boolean;
 }
 
 export class RegistryServer {
   readonly port: number;
   readonly enrollmentToken: string;
+  /** authorizes admin one-shots (pair-create / node-revoke), loopback only.
+   *  v1.1.9: split from the enrollment token, which every enrolled node holds */
+  readonly adminToken: string;
+  readonly maxConnections: number;
+  readonly maxConnectionsPerIp: number;
+  readonly preAuthTimeoutMs: number;
   /** E2EE (Noise_IK): server static keypair (null = secure path disabled) */
   readonly noiseStatic: { priv: Buffer; pub: Buffer } | null;
   /** handshake-replay guard (per process) */
@@ -138,6 +196,9 @@ export class RegistryServer {
   private readonly nodes = new Map<string, NodeEntry>();
   /** goal ledger: goalId -> routing record (in-memory only) */
   private readonly ledger = new Map<string, LedgerEntry>();
+  /** accepted sockets (connection caps) and their per-source-IP counts */
+  private readonly liveSockets = new Set<Socket>();
+  private readonly perIp = new Map<string, number>();
   private webServer: HttpServer | null = null;
   private server: Server | null = null;
   private readonly registryReload: { reload(): Promise<void> } | null;
@@ -146,11 +207,18 @@ export class RegistryServer {
     port?: number;
     registry?: { reload(): Promise<void> };
     noiseStatic?: { priv: Buffer; pub: Buffer } | null;
+    maxConnections?: number;
+    maxConnectionsPerIp?: number;
+    preAuthTimeoutMs?: number;
   } = {}) {
     this.port = opts.port ?? 0;
     this.registryReload = opts.registry ?? null;
     this.noiseStatic = opts.noiseStatic ?? null;
     this.enrollmentToken = ensureRegistryToken();
+    this.adminToken = ensureAdminToken();
+    this.maxConnections = opts.maxConnections ?? LIMITS.maxConnections;
+    this.maxConnectionsPerIp = opts.maxConnectionsPerIp ?? LIMITS.maxConnectionsPerIp;
+    this.preAuthTimeoutMs = opts.preAuthTimeoutMs ?? LIMITS.preAuthTimeoutMs;
     this.loadEnrollments();
   }
 
@@ -165,11 +233,12 @@ export class RegistryServer {
         if (typeof rec === "string") {
           this.enrolled.set(nid, { pub: rec, roles: ["execute"] });
         } else if (rec && typeof rec === "object") {
-          const r = rec as { pub?: string; roles?: unknown };
+          const r = rec as { pub?: string; roles?: unknown; revoked?: unknown };
           if (typeof r.pub === "string") {
             this.enrolled.set(nid, {
               pub: r.pub,
               roles: validRoles(r.roles) ? r.roles : ["execute"],
+              ...(r.revoked === true ? { revoked: true } : {}),
             });
           }
         }
@@ -180,7 +249,12 @@ export class RegistryServer {
   private persistEnrollments(): void {
     mkdirSync(raoStateDir(), { recursive: true });
     const data: Record<string, PairingRecord> = {};
-    for (const [nid, rec] of this.enrolled) data[nid] = rec;
+    for (const [nid, rec] of this.enrolled) {
+      // the file keeps its old shape unless the identity is actually revoked
+      data[nid] = rec.revoked
+        ? { pub: rec.pub, roles: rec.roles, revoked: true }
+        : { pub: rec.pub, roles: rec.roles };
+    }
     writeFileSync(registryNoiseEnrollPath(), JSON.stringify(data, null, 2));
   }
 
@@ -218,10 +292,37 @@ export class RegistryServer {
       throw new Error("pairing code was issued for a different nodeId");
     }
     this.pairingCodes.delete(code); // one-time
+    // a fresh pairing code is the way back for a revoked identity: re-enrolling
+    // replaces the record, which clears the denylist entry
     const record: PairingRecord = { pub: noisePub.toString("base64"), roles: rec.roles };
     this.enrolled.set(nodeId, record);
     this.persistEnrollments();
     return record;
+  }
+
+  /* -- denylist (admin one-shots: node-revoke / node-restore) --------------- */
+
+  /** revoke: the identity can no longer register and its live link is closed.
+   *  Recovery is a fresh pairing code (re-pair) or node-restore — a revoked
+   *  node never comes back on its own. */
+  setNodeRevoked(nodeId: string, revoked: boolean): boolean {
+    const rec = this.enrolled.get(nodeId);
+    if (!rec) return false;
+    if (revoked) rec.revoked = true;
+    else delete rec.revoked;
+    this.persistEnrollments();
+    const node = this.nodes.get(nodeId);
+    if (node && node.sock !== null) {
+      const dead = node.sock;
+      node.sock = null; // offline now; the close handler sees sock !== node.sock
+      node.session = null;
+      try { dead.destroy(); } catch { /* already gone */ }
+    }
+    return true;
+  }
+
+  isNodeRevoked(nodeId: string): boolean {
+    return this.enrolled.get(nodeId)?.revoked === true;
   }
 
   /* -- node directory ------------------------------------------------------ */
@@ -308,7 +409,17 @@ export class RegistryServer {
     const gid = frame.goalId ?? undefined;
     if (!gid) return;
     const entry = this.ledger.get(gid);
-    if (!entry || entry.initiatorId === fromNodeId) return; // not ours / self
+    if (!entry) return;
+    // 只有该 goal 的执行端可以往回发帧：其他节点（哪怕也持有合法身份）
+    // 不得向别人的 goal 注入事件/回执/状态
+    if (entry.targetId !== fromNodeId) {
+      if (entry.initiatorId !== fromNodeId) {
+        console.error(
+          `[registry] dropped ${String(frame.type ?? "frame")} for goal ${gid}: ` +
+          `node ${fromNodeId} is not its executor`);
+      }
+      return; // not ours / self-dispatched: nothing to route back
+    }
     if (frame.type === "goal_status") {
       entry.state = String(frame.status ?? "unknown");
       entry.lastUpdateMs = Date.now();
@@ -341,6 +452,13 @@ export class RegistryServer {
       const goal = (msg.goal ?? {}) as Record<string, unknown>;
       const gid = String(goal.goalId ?? "");
       if (!gid) return deny(ErrorCode.InvalidMessage, "goal.goalId required");
+      // goalId 归属：同一个 goalId 只能属于一组（发起方 → 目标）。同一组合的
+      // 重发放行；换人或换目标一律拒绝，否则台账项会被覆盖、原发起方失联。
+      const held = this.ledger.get(gid);
+      if (held && (held.initiatorId !== fromNodeId || held.targetId !== target)) {
+        return deny(ErrorCode.GoalConflict,
+          `goal ${gid} already belongs to ${held.initiatorId} → ${held.targetId}`);
+      }
       const tNode = this.nodes.get(target);
       if (!tNode) return deny(ErrorCode.NodeOffline, `unknown target node ${target}`);
       if (tNode.sock === null) return deny(ErrorCode.NodeOffline, `target node ${target} offline`);
@@ -514,14 +632,34 @@ export class RegistryServer {
   }
 
   private handleConnection(sock: Socket): void {
+    const peer = sock.remoteAddress ?? "?";
+    // 连接数上限：未认证连接也能耗尽文件句柄与内存，所以先于一切检查
+    const ip = peerKey(peer);
+    const fromIp = this.perIp.get(ip) ?? 0;
+    if (this.liveSockets.size >= this.maxConnections || fromIp >= this.maxConnectionsPerIp) {
+      console.error(
+        `[registry] connection limit reached (${this.liveSockets.size} total, ` +
+        `${fromIp} from ${ip}); rejecting ${peer}`);
+      hangUp(sock, JSON.stringify({
+        type: "error", code: ErrorCode.RateLimited, message: "too many connections",
+      }) + "\n");
+      return;
+    }
+    this.liveSockets.add(sock);
+    this.perIp.set(ip, fromIp + 1);
+    sock.on("close", () => {
+      this.liveSockets.delete(sock);
+      const left = (this.perIp.get(ip) ?? 1) - 1;
+      if (left > 0) this.perIp.set(ip, left);
+      else this.perIp.delete(ip);
+    });
     sock.setNoDelay?.(true);
     // 与 daemon 侧对齐：内核保活，避免静默死链
     sock.setKeepAlive?.(true, 10000);
-    const rl = createInterface({ input: sock, terminal: false });
-    rl.on("error", () => { /* socket error handled below */ });
     let nodeId: string | null = null;
     let session: NoiseSessionShape | null = null;
-    const peer = sock.remoteAddress ?? "?";
+    /** the server already hung up on this connection (rejected / overflowed) */
+    let dead = false;
     const writeLine = (obj: Record<string, unknown>): void => {
       try {
         if (session) {
@@ -534,35 +672,57 @@ export class RegistryServer {
         try { sock.destroy(); } catch { /* already gone */ }
       }
     };
-    rl.on("line", (raw) => {
-      const line = raw.trim();
-      if (!line) return;
-      if (session && nodeId !== null) {
-        let frame: WrappedMsg;
-        try { frame = JSON.parse(line); } catch { return; }
-        let msg: WrappedMsg;
-        try {
-          msg = JSON.parse(session.recv(frame).toString("utf8")) as WrappedMsg;
-        } catch {
-          // replay/tamper: fail-closed — drop the link
-          sock.destroy();
+    // 握手前超时：一次性守卫，注册成功即清除。注册之后不设任何空闲超时
+    // （AGENTS.md §4.4：安静阶段如 wait_file 会杀死桥）。
+    const preAuthGuard = setTimeout(() => {
+      console.error(`[registry] no register from ${peer} within ${this.preAuthTimeoutMs}ms; closing`);
+      sock.destroy();
+    }, this.preAuthTimeoutMs);
+    // 按行读取带长度上限：注册前很紧（register 帧很小），注册后放宽
+    attachLineReader(
+      sock,
+      () => (nodeId === null ? LIMITS.preAuthLineMax : LIMITS.lineMax),
+      (raw) => {
+        const line = raw.trim();
+        if (!line || dead || sock.destroyed) return;
+        if (session && nodeId !== null) {
+          let frame: WrappedMsg;
+          try { frame = JSON.parse(line); } catch { return; }
+          let msg: WrappedMsg;
+          try {
+            msg = JSON.parse(session.recv(frame).toString("utf8")) as WrappedMsg;
+          } catch {
+            // replay/tamper: fail-closed — drop the link
+            sock.destroy();
+            return;
+          }
+          if (!this.confirm(nodeId, sock, session)) return;
+          this.handleAuthenticated(msg, nodeId, writeLine, sock);
           return;
         }
+        let msg: WrappedMsg;
+        try { msg = JSON.parse(line); } catch { return; }
+        if (nodeId === null) {
+          this.handleFirstLine(msg, sock, peer, writeLine, (nid, _roles, sess) => {
+            nodeId = nid;
+            session = sess;
+            clearTimeout(preAuthGuard);
+          });
+          // handleFirstLine ends the socket for one-shots and rejections: a
+          // rejected connection must not get a second chance at registering
+          if (sock.writableEnded) dead = true;
+          return;
+        }
+        if (!this.confirm(nodeId, sock, null)) return;
         this.handleAuthenticated(msg, nodeId, writeLine, sock);
-        return;
-      }
-      let msg: WrappedMsg;
-      try { msg = JSON.parse(line); } catch { return; }
-      if (nodeId === null) {
-        this.handleFirstLine(msg, sock, peer, writeLine, (nid, roles, sess) => {
-          nodeId = nid;
-          session = sess;
-          void roles;
-        });
-        return;
-      }
-      this.handleAuthenticated(msg, nodeId, writeLine, sock);
-    });
+      },
+      () => {
+        console.error(`[registry] line exceeds the limit from ${peer}; closing`);
+        hangUp(sock, JSON.stringify({
+          type: "error", code: ErrorCode.FrameTooLarge, message: "line too large",
+        }) + "\n");
+      },
+    );
     sock.on("close", () => {
       if (nodeId) {
         const node = this.nodes.get(nodeId);
@@ -583,6 +743,49 @@ export class RegistryServer {
         }
       }
     });
+  }
+
+  /**
+   * 注册成功 ≠ 上线。新连接要用会话密钥发过一帧合法数据帧，才成为该
+   * nodeId 的在线链路并关闭旧连接。重放的 ik1 握手能走完，但攻击者没有
+   * 会话密钥，产生不了合法数据帧，所以永远替换不了受害者的连接。
+   * 返回 false 表示这条连接不得继续处理该帧（已撤销或未知节点）。
+   */
+  private confirm(nid: string, sock: Socket, session: NoiseSessionShape | null): boolean {
+    if (this.enrolled.get(nid)?.revoked) {
+      sock.destroy(); // revoked while this link was pending or live
+      return false;
+    }
+    const node = this.nodes.get(nid);
+    if (!node) {
+      sock.destroy();
+      return false;
+    }
+    if (node.sock !== sock) {
+      if (node.sock !== null) {
+        console.error(
+          `[registry] node ${nid} resumed from ${sock.remoteAddress ?? "?"}; closing its previous link`);
+        try { node.sock.destroy(); } catch { /* stale */ }
+      }
+      node.sock = sock;
+      node.session = session;
+      node.peer = sock.remoteAddress ?? node.peer;
+      node.lastSeen = Date.now();
+      this.persistNodes();
+      void this.registryReload?.reload().catch(() => { /* registry optional */ });
+    }
+    return true;
+  }
+
+  /** admin one-shots never travel over the network:
+   *  loopback peer AND the admin token (not the enrollment token) */
+  private requireAdmin(sock: Socket, msg: WrappedMsg): void {
+    if (!isLoopbackAddress(sock.remoteAddress)) {
+      throw new Error("admin commands are only accepted from loopback");
+    }
+    if (msg.adminToken !== this.adminToken) {
+      throw new Error("admin token mismatch");
+    }
   }
 
   private handleAuthenticated(
@@ -623,17 +826,19 @@ export class RegistryServer {
     writeLine: (obj: Record<string, unknown>) => void,
     onRegistered: (nodeId: string, roles: Role[], session: NoiseSessionShape | null) => void,
   ): void {
-    const reject = (message: string): void => {
-      writeLine({ type: "error", message });
-      sock.destroy();
+    const reject = (message: string, code?: string): void => {
+      writeLine({ type: "error", code, message });
+      // end() flushes the error frame; destroy() right after write() may drop
+      // it. The peer is unregistered, so the pre-auth guard still closes this
+      // socket if it never hangs up.
+      sock.end();
     };
     // one-shot control lines before any register: pairing endpoints
     if (msg.cmd === "pair-create") {
-      // admin-only: possession of the local registry token
+      // admin-only: a loopback peer holding the admin token. NOT the enrollment
+      // token — every enrolled node has that one (v1.1.9 split)
       try {
-        if (msg.adminToken !== this.enrollmentToken) {
-          throw new Error("admin token mismatch");
-        }
+        this.requireAdmin(sock, msg);
         const roles: Role[] = validRoles(msg.roles) ? msg.roles : ["execute"];
         const made = this.createPairingCode(String(msg.nodeId ?? ""), roles);
         writeLine({
@@ -641,6 +846,25 @@ export class RegistryServer {
           roles: made.roles, expiresMs: made.expiresMs,
           masterVersion: RAO_VERSION,
         });
+      } catch (err) {
+        writeLine({
+          type: "error",
+          message: String((err as Error)?.message ?? err),
+        });
+      }
+      sock.end();
+      return;
+    }
+    if (msg.cmd === "node-revoke" || msg.cmd === "node-restore") {
+      const revoke = msg.cmd === "node-revoke";
+      try {
+        this.requireAdmin(sock, msg);
+        const target = String(msg.nodeId ?? "");
+        if (!this.setNodeRevoked(target, revoke)) {
+          throw new Error(`node ${target} has no paired identity`);
+        }
+        console.error(`[registry] node ${target} ${revoke ? "revoked" : "restored"} by admin`);
+        writeLine({ type: revoke ? "revoked" : "restored", nodeId: target });
       } catch (err) {
         writeLine({
           type: "error",
@@ -687,6 +911,11 @@ export class RegistryServer {
     }
     const claimed = validRoles(msg.roles) ? msg.roles : ["execute" as Role];
     const enrolled = this.enrolled.get(nid);
+    if (enrolled?.revoked) {
+      // denylist: a revoked identity stays out until it is re-paired or restored
+      reject(`node ${nid} is revoked; re-pair to re-enroll`, ErrorCode.NodeRevoked);
+      return;
+    }
 
     let session: NoiseSessionShape | null = null;
     let roles: Role[];
@@ -753,20 +982,19 @@ export class RegistryServer {
       });
     }
 
+    // 注册成功 ≠ 上线：这条连接要发过一帧（confirm）才替换旧连接。在那之前
+    // 它只是「已认证、待确认」——不计入在线目录，也不接管旧链路。
     const prev = this.nodes.get(nid);
-    if (prev && prev.sock !== null) {
-      try { prev.sock.destroy(); } catch { /* stale */ }
-    }
+    const prevLive = prev && prev.sock !== null ? prev : null;
     this.nodes.set(nid, {
       info: (msg.capabilities ?? {}) as Record<string, unknown>,
       roles,
       lastSeen: Date.now(),
-      sock,
-      peer,
-      session,
+      sock: prevLive?.sock ?? null,
+      peer: prevLive?.peer ?? peer,
+      session: prevLive?.session ?? null,
     });
     this.persistNodes();
-    void this.registryReload?.reload().catch(() => { /* registry optional */ });
     onRegistered(nid, roles, session);
   }
 }

@@ -18,7 +18,9 @@ import {
 } from "./agents.js";
 import { remoteHashes } from "./provision.js";
 import { startMcp } from "./mcp/server.js";
-import { RegistryServer, registryTokenPath } from "./registry/server.js";
+import {
+  RegistryServer, isLoopbackAddress, registryAdminTokenPath, registryTokenPath,
+} from "./registry/server.js";
 import { RAO_VERSION } from "./version.js";
 import { Command } from "commander";
 
@@ -281,7 +283,8 @@ async function cmdRegistryRun(
   }
   process.stdout.write(
     `rao registry listening on 0.0.0.0:${bound}\n` +
-    `  token: ${server.enrollmentToken}  (${registryTokenPath()})\n` +
+    `  token:       ${server.enrollmentToken}  (${registryTokenPath()})\n` +
+    `  admin token: ${server.adminToken}  (${registryAdminTokenPath()}; 仅本机管理命令使用，不要下发给节点)\n` +
     `  noise: ${keyPath}\n` +
     (webBound !== null
       ? `  web:   http://127.0.0.1:${webBound}/  (read-only; ${webPublic ? "0.0.0.0" : "localhost only"})\n`
@@ -294,16 +297,25 @@ async function cmdRegistryRun(
   return 0;
 }
 
-function dialOneShot(port: number, msg: Record<string, unknown>): Promise<any> {
+function dialOneShot(
+  port: number, msg: Record<string, unknown>, host = "127.0.0.1",
+): Promise<any> {
   return new Promise((resolve) => {
-    const sock = connect({ host: "127.0.0.1", port });
+    const sock = connect({ host, port });
     const guard = setTimeout(
-      () => resolve({ type: "error", message: "registry unreachable" }), 5000);
+      () => {
+        sock.destroy();
+        resolve({ type: "error", message: "registry unreachable" });
+      }, 5000);
     const rl = createInterface({ input: sock, terminal: false });
     rl.on("error", () => { /* handled via guard */ });
     rl.on("line", (raw) => {
       clearTimeout(guard);
       try { resolve(JSON.parse(raw)); } catch { /* skip */ }
+    });
+    sock.on("error", () => {
+      clearTimeout(guard);
+      resolve({ type: "error", message: "registry unreachable" });
     });
     sock.on("connect", () => {
       sock.write(JSON.stringify(msg) + "\n");
@@ -311,17 +323,41 @@ function dialOneShot(port: number, msg: Record<string, unknown>): Promise<any> {
   });
 }
 
+/** 管理类一次性命令（pair-create / node-revoke）只被回环来源接受，
+ *  所以端点必须是本机；返回 null 并已打印原因时表示不可用。 */
+function adminEndpoint(endpoint: string): { host: string; port: number } | null {
+  const [rawHost, portStr] = endpoint.split(":");
+  const host = rawHost === "localhost" ? "127.0.0.1" : (rawHost || "127.0.0.1");
+  if (!isLoopbackAddress(host)) {
+    process.stdout.write(
+      `管理命令只能在 registry 所在机器上执行（${endpoint} 不是回环地址）；` +
+      `请登录该机器后重试，或改用 --registry 127.0.0.1:<port>\n`);
+    return null;
+  }
+  return { host, port: Number(portStr) || 9700 };
+}
+
+function readAdminToken(): string | null {
+  try {
+    const tok = readFileSync(registryAdminTokenPath(), "utf8").trim();
+    if (tok) return tok;
+  } catch { /* none */ }
+  process.stdout.write(
+    `找不到管理令牌 (${registryAdminTokenPath()})；它由 rao registry 首次启动时生成\n`);
+  return null;
+}
+
 async function cmdPair(
   nodeId: string, rolesCsv: string, endpoint: string,
 ): Promise<number> {
   const roles = rolesCsv.split(",").map((s) => s.trim()).filter(Boolean);
-  let adminToken = "";
-  try { adminToken = readFileSync(registryTokenPath(), "utf8").trim(); } catch { /* none */ }
-  const [host, portStr] = endpoint.split(":");
-  const port = Number(portStr) || 9700;
-  const reply = await dialOneShot(port, {
+  const target = adminEndpoint(endpoint);
+  if (!target) return 1;
+  const adminToken = readAdminToken();
+  if (adminToken === null) return 1;
+  const reply = await dialOneShot(target.port, {
     cmd: "pair-create", adminToken, nodeId, roles,
-  });
+  }, target.host);
   if (reply?.type !== "pair-code") {
     process.stdout.write(`配对失败: ${JSON.stringify(reply)}\n`);
     return 1;
@@ -330,6 +366,30 @@ async function cmdPair(
     `配对码: ${reply.code}  (nodeId=${reply.nodeId}, roles=${JSON.stringify(reply.roles)}, 5 分钟内有效)\n` +
     `在设备上执行:\n` +
     `  node rda_daemon.mjs pair --master ${endpoint} --node-id ${reply.nodeId} --code ${reply.code}\n`);
+  return 0;
+}
+
+/** 撤销一个已配对节点：其身份不能再用、在线链路立即断开。恢复只能靠
+ *  重新配对（换新码）或 `--restore`（同一把密钥重新放行）。 */
+async function cmdRevoke(
+  nodeId: string, restore: boolean, endpoint: string,
+): Promise<number> {
+  const target = adminEndpoint(endpoint);
+  if (!target) return 1;
+  const adminToken = readAdminToken();
+  if (adminToken === null) return 1;
+  const verb = restore ? "恢复" : "撤销";
+  const reply = await dialOneShot(target.port, {
+    cmd: restore ? "node-restore" : "node-revoke", adminToken, nodeId,
+  }, target.host);
+  if (reply?.type !== (restore ? "restored" : "revoked")) {
+    process.stdout.write(`${verb}失败: ${JSON.stringify(reply)}\n`);
+    return 1;
+  }
+  process.stdout.write(restore
+    ? `已恢复节点 ${reply.nodeId}（同一把配对密钥重新放行）\n`
+    : `已撤销节点 ${reply.nodeId}：其链路已断开，该身份不能再注册；` +
+      `要重新接入请重新配对，或执行 rao revoke ${reply.nodeId} --restore\n`);
   return 0;
 }
 
@@ -417,13 +477,24 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 
   program
     .command("pair")
-    .description("生成设备配对一次性码（在设备上执行 rda_daemon.mjs pair 完成配对）")
+    .description("生成设备配对一次性码（在设备上执行 rda_daemon.mjs pair 完成配对；本机管理命令）")
     .requiredOption("--node <id>", "要配对的 nodeId")
     .option("--roles <list>", "授予的角色位（默认 execute）", "execute")
     .option("--registry <host:port>", "registry 端点（默认 settings.registry 或 127.0.0.1:9700）")
     .action(async (opts: { node: string; roles: string; registry?: string }) => {
       process.exitCode = await cmdPair(
         opts.node, opts.roles, opts.registry ?? registryEndpoint());
+    });
+
+  program
+    .command("revoke")
+    .description("撤销已配对节点（断开其链路、拒绝其注册；本机管理命令）")
+    .argument("<nodeId>", "要撤销的节点")
+    .option("--restore", "恢复（放行同一把配对密钥）", false)
+    .option("--registry <host:port>", "registry 端点（默认 settings.registry 或 127.0.0.1:9700）")
+    .action(async (nodeId: string, opts: { restore: boolean; registry?: string }) => {
+      process.exitCode = await cmdRevoke(
+        nodeId, opts.restore, opts.registry ?? registryEndpoint());
     });
 
   program

@@ -45,6 +45,18 @@ export const LIMITS = {
   steeredCommandMax: 4_096,
   /** wire frame cap (JSON line) */
   frameMax: 64 * 1024,
+  /** max wire line (bytes) a listener accepts BEFORE the peer registered:
+   *  a register frame is small, so this can be tight */
+  preAuthLineMax: 32 * 1024,
+  /** max wire line (bytes) on a registered link (goals carry whole plans;
+   *  encrypted frames are base64, ~1.37x the plaintext) */
+  lineMax: 1024 * 1024,
+  /** a connection that has not registered by then is closed (one-shot guard;
+   *  registered links never get an idle timeout — AGENTS.md §4.4) */
+  preAuthTimeoutMs: 10_000,
+  /** concurrent connections a listener accepts: total, and per source IP */
+  maxConnections: 1024,
+  maxConnectionsPerIp: 32,
   /** daemon buffered events per goal */
   eventBuffer: 5_000,
 } as const;
@@ -84,6 +96,9 @@ export const ErrorCode = {
   NodeOffline: "NODE_OFFLINE",
   CycleDetected: "CYCLE_DETECTED",
   HopBudgetExceeded: "HOP_BUDGET_EXCEEDED",
+  // registry hardening (v1.1.9)
+  GoalConflict: "GOAL_CONFLICT",
+  NodeRevoked: "NODE_REVOKED",
   InternalError: "INTERNAL_ERROR",
 } as const;
 export type ErrorCodeValue = (typeof ErrorCode)[keyof typeof ErrorCode];

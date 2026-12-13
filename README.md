@@ -7,8 +7,8 @@
 
 - 当前版本：**1.1.8**（`src/version.ts` 为唯一版本来源；Python 实现已归档于
   `legacy/python-v0.11.1` 分支/tag，本仓库为 **Node.js / TypeScript 重写版**）
-- 测试：**177 个用例**（单元 / 编排 / 运行时进程 / 传输栈 / Noise_IK / 配对 /
-  Registry 路由）+ 真机 T1-T6 + T7（`scripts/device-verify.mjs`）
+- 测试：**208 个用例**（单元 / 编排 / 运行时进程 / 传输栈 / Noise_IK / 配对 /
+  Registry 路由与加固）+ 真机 T1-T6 + T7（`scripts/device-verify.mjs`）
 - 许可：MIT
 - 仓库不变量（agents & contributors 必读）：[AGENTS.md](AGENTS.md)
 

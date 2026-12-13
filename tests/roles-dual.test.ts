@@ -50,8 +50,9 @@ async function pairNode(
   nodeId: string,
   roles: string[],
 ): Promise<{ keyPair: { priv: string; pub: string }; paired: any }> {
+  // pair-create is an admin one-shot: the admin token, not the enrollment token
   const pc = await dial({
-    cmd: "pair-create", adminToken: registry.enrollmentToken, nodeId, roles,
+    cmd: "pair-create", adminToken: registry.adminToken, nodeId, roles,
   });
   expect(pc?.type).toBe("pair-code");
   const kp = x25519Generate();

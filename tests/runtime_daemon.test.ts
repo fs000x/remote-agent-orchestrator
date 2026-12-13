@@ -81,6 +81,38 @@ function mkGoal(over: Record<string, unknown> = {}): Record<string, unknown> {
   };
 }
 
+/** bare TCP peer (raw writes): collects JSON lines, notices close */
+function rawPeer(p: number): { sock: import("node:net").Socket; lines: any[]; closed: Promise<void> } {
+  const sock = connect({ host: "127.0.0.1", port: p });
+  const lines: any[] = [];
+  sock.on("error", () => { /* expected: the daemon hangs up mid-write */ });
+  const closed = new Promise<void>((res) => sock.on("close", () => res()));
+  let buf = "";
+  sock.on("data", (c: Buffer) => {
+    buf += c.toString("utf8");
+    for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+      const l = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      try { lines.push(JSON.parse(l)); } catch { /* partial */ }
+    }
+  });
+  return { sock, lines, closed };
+}
+
+async function closedWithin(
+  peer: { closed: Promise<void>; sock: { destroyed: boolean } },
+  ms: number, what: string,
+): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    peer.closed,
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`${what}: connection not closed within ${ms}ms`)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 async function runCli(home: string, args: string[]): Promise<{
   code: number | null; stdout: string; stderr: string;
 }> {
@@ -138,6 +170,34 @@ describe("daemon: auth-first wire", () => {
     expect(reply.message).toBe("auth required");
     conn.close();
   });
+
+  it("a line over the pre-auth cap is refused and the connection closed (FRAME_TOO_LARGE)", async () => {
+    // readline would buffer a line of any length, before any token is shown
+    const peer = rawPeer(port);
+    peer.sock.write(JSON.stringify({
+      cmd: "auth", token, pad: "x".repeat(48 * 1024),
+    }) + "\n");
+    await closedWithin(peer, 4000, "oversized pre-auth line");
+    expect(peer.lines[0]).toMatchObject({ type: "error", code: "FRAME_TOO_LARGE" });
+    // the daemon itself is unharmed
+    const ok = await authedConn();
+    ok.close();
+  }, 15000);
+
+  it("a line with no newline at all is capped too", async () => {
+    const peer = rawPeer(port);
+    for (let i = 0; i < 8; i++) peer.sock.write("x".repeat(8192)); // 64 KiB, no newline
+    await closedWithin(peer, 4000, "unterminated pre-auth line");
+    expect(peer.lines[0]).toMatchObject({ code: "FRAME_TOO_LARGE" });
+  }, 15000);
+
+  it("an authed connection may send far more than the pre-auth cap", async () => {
+    const conn = await authedConn();
+    conn.send({ cmd: "ping", pad: "y".repeat(200 * 1024) });
+    const pong = await conn.waitFor((m) => m.type === "pong");
+    expect(pong.ts).toBeGreaterThan(0);
+    conn.close();
+  }, 15000);
 
   it("ping → pong", async () => {
     const conn = await authedConn();

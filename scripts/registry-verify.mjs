@@ -116,9 +116,9 @@ try {
   ssh.end();
   console.log("[verify] runtime deployed");
 
-  /* 2) 配对 + 启动远程 EXECUTOR */
+  /* 2) 配对 + 启动远程 EXECUTOR（pair-create 是本机管理命令：管理令牌） */
   const pc = await dial({
-    cmd: "pair-create", adminToken: reg.enrollmentToken,
+    cmd: "pair-create", adminToken: reg.adminToken,
     nodeId: DEV.id, roles: ["execute"],
   });
   const pairOut = await sshExec(sshDev,
@@ -142,7 +142,7 @@ try {
 
   /* 3) 本机配对 INITIATOR */
   const pc2 = await dial({
-    cmd: "pair-create", adminToken: reg.enrollmentToken,
+    cmd: "pair-create", adminToken: reg.adminToken,
     nodeId: "pc-init", roles: ["initiate"],
   });
   const initHome = join(dir, "init-home");

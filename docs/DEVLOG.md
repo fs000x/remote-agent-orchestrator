@@ -437,3 +437,86 @@
   daemon（v1.1.7 条件重启）；留待下一次本就要改运行时的版本顺手更正。
 - 验证：177 用例全绿；护栏对故意泄漏用例实测 EXIT=1 并给出定位信息；
   真实 `~/.rao` 在测试前后逐字节不变；补丁不改运行时/wire，未跑真机闸门。
+
+## v1.1.9 P0 (2026-12-13，未发版) — 加固补丁（分支 `feature/v1.1.9-p0-hardening`）
+
+> 方案见 `docs/DESIGN-V2.md` §19（P0 清单）。本条只覆盖 P0；P1–P3 未开始。
+> **`RAO_VERSION` 仍是 1.1.8**：改了运行时与 Registry，发版前必须改版本并重跑
+> L6 两项真机闸门（AGENTS.md §1）。
+
+### Registry（`src/registry/server.ts`，wire 向后兼容，未升主版本）
+
+1. **台账只对归属方可写**：`ledgerRoute` 校验 `entry.targetId === from`——
+   此前任何已注册节点都能往别人的 goal 里注入伪造的 result / goal_status。
+2. **goalId 归属**：同一 goalId 只属于一组「发起方 → 目标」，换人或换目标回
+   `GOAL_CONFLICT`；此前台账项会被静默覆盖，原发起方失联。
+3. **管理令牌拆分**：`pair-create` 原先认注册令牌，而注册令牌每个节点都持有，
+   等于任何节点都能给自己签发 `initiate`。新增 `~/.rao/admin-token`，管理类
+   一次性命令只接受**回环来源 + 管理令牌**。
+4. **撤销名单**：`node-revoke` / `node-restore`（新增 `rao revoke` CLI），
+   `revoked: true` 随登记持久化；被撤销身份注册回 `NODE_REVOKED`，在线链路
+   立即断开。恢复只能靠重新配对或 `--restore`。
+5. **按行读取带长度上限**（新文件 `src/wire.ts`）：`readline` 会把一行无上限
+   缓冲，未认证连接即可撑内存。注册前 32 KiB、注册后 1 MiB，超出回
+   `FRAME_TOO_LARGE`。daemon 本地端口同改（运行时零依赖，内联实现）。
+6. **未注册连接 10 秒超时、连接数上限**（全局 1024 / 单 IP 32）。已注册链路
+   仍然**没有任何空闲超时**（AGENTS.md §4.4 不回退）。
+7. **注册 ≠ 上线**：新连接发过一帧合法数据帧，才成为该 nodeId 的在线链路并
+   关闭旧连接。此前注册即替换——重放一段抓来的握手就能把在线节点踢下线
+   （ephemeral 集合在 Registry 重启后是空的）。
+8. **发起端链路心跳**（`RegistryClient`）：注册即 ping，之后每 15 秒一次，
+   45 秒没有 pong 重拨；`linkAlive()` 在第一个 pong 之后才为真。此前发起端
+   拨通后再不看链路，Registry 整机消失时每次派发都 `RPC_TIMEOUT`。daemon
+   侧补「注册后立即 ping」（原先等 15 秒才发第一次心跳）。
+9. **relay join 行缺口**：上限检查原先只量「未结束的部分」，整行与换行符同段
+   到达时漏过；被拒绝的连接还能换个合法 join 再进来。两处都堵上。
+
+### 引擎（`src/runtime/rda.mjs`）——进程树回收
+
+- 步骤超时 / cancel / `abort()` 回收整棵进程树：Windows 用
+  `taskkill /PID <pid> /T /F`，POSIX 以 `detached: true` 起独立进程组后
+  `kill(-pid)`。此前只杀 shell：Windows 上孙进程存活并持有 stdio 管道，
+  `close` 永不触发，goal 卡死在那一步。
+- 不再无限等 `close`：以 `exit` + 1 秒宽限结算。`server &` 这类留下后台进程的
+  步骤原先会卡到超时、超时之后也卡住。
+- cancel 现在会打断正在运行的 shell 步骤（原先要等步骤自己结束或超时）。
+- **未验证**：POSIX 分支（进程组）只在这台 Windows 机器上跑过 Windows 分支，
+  需在 macOS / Linux 上跑一遍（方案 V0-4）。
+
+### 实现中发现的、方案里写错或没写到的
+
+- 方案 §6.6 写的「64 KB 行上限」不安全：`goal_snapshot` 带最近 50 个事件，
+  Noise 帧又是 base64（约 1.37 倍），很容易超过。改为注册前 32 KiB、
+  注册后 1 MiB。
+- 方案说 relay 没有 join 行上限——不对，早就有 4096 字节上限，缺的是上面第 9
+  条那个形态。
+- `write()` 后立刻 `destroy()` 会丢最后一帧（关闭时若还有未读入站数据，内核发
+  RST 并丢弃发送缓冲）。Registry / relay / daemon 的拒绝路径都改成 `end()` 加
+  兜底 `destroy()`，否则 `NODE_REVOKED`、`FRAME_TOO_LARGE` 这些新错误码对端
+  根本收不到。
+- 长度上限的缺口不是 relay 独有：我第一版读取器也只量「未结束的部分」，
+  被新用例抓到（36 KiB 的注册行分多段到达，换行符在最后一段里）。
+- 既有缺陷，**未修**：Windows 上步骤命令以引号开头会失败（`cmd /d /s /c` 的
+  `/S` 吃掉首尾引号，`"C:\Program Files\..."` 被截成 `C:\Program`）。不在 P0
+  清单里，留到 P1 执行策略一并处理。
+- 既有局限，**未解决**：父进程先于超时退出时，Windows 上无法再按树定位孤儿
+  进程（`taskkill /T` 只能从活着的根往下找），只是不再挂死。要彻底回收需要
+  Job Object。
+
+### 运行时与部署影响
+
+- 改了 `rda.mjs` / `rda_daemon.mjs` 的字节，`codeHash` 变化：SSH 模式已部署
+  设备下次派发时 daemon 会条件重启（v1.1.7）。**节点模式不自动下发运行时**，
+  需手工更新设备上的 `src/runtime/*.mjs`。
+- 混布：v1.1.8 的 daemon 对上新 Registry 能工作，但每次重连后头 15 秒不可
+  路由（它要等第一次心跳才发首帧）；v1.1.8 的发起端对新 Registry 无影响
+  （首条 route 帧即确认）；新 daemon / 发起端对旧 Registry 无影响。
+- 升级后 `rao pair` 必须在 Registry 所在机器上执行，且读 `admin-token`。
+- 顺手更正 `rda_daemon.mjs` 里自愈注释的根因（v1.1.8 条说过留到下次改运行时
+  一起改）：macOS 本地网络隐私对子进程同样生效，自愈不会触发。
+
+### 验证
+
+- 208 用例全绿（177 → 208，新增 `tests/client-heartbeat.test.ts`）；类型检查与
+  构建通过；11 个涉及时序的测试文件连跑 3 遍稳定。
+- 真机闸门**未跑**。

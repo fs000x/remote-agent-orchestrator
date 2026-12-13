@@ -292,11 +292,19 @@ rao registry --port 9700 --web 9701   # 附带只读状态页（默认仅本机�
 ```
 
 `devices.json` 里 INITIATOR 通过 `settings.registry` 指向该端点（默认
-`127.0.0.1:9700`）。取管理/注册令牌：
+`127.0.0.1:9700`）。Registry 有**两把互不通用的令牌**（v1.1.9 起分开）：
 
-```bash
-cat ~/.rao/master-token
-```
+| 文件 | 用途 | 给谁 |
+|---|---|---|
+| `~/.rao/master-token` | 注册令牌（文件名沿用旧版）：节点注册时出示 | 下发给每个节点（`--token` / 配对响应） |
+| `~/.rao/admin-token` | 管理令牌：`pair-create` / `node-revoke` / `node-restore` | **只留在 Registry 所在机器**，不要下发 |
+
+管理类命令只接受**回环来源 + 管理令牌**，所以 `rao pair` / `rao revoke` 必须在
+Registry 所在机器上执行（`--registry` 填 `127.0.0.1:<port>`）。两把令牌都在
+Registry 首次启动时自动生成（0600）。
+
+> v1.1.9 之前 `rao pair` 用的是注册令牌——而注册令牌每个节点都持有，等于任何
+> 节点都能给自己签发 initiate 角色。升级后请重新分发：设备只拿注册令牌。
 
 ### 7.2 设备侧
 
@@ -328,7 +336,7 @@ node rda_daemon.mjs ping
 明文注册令牌只防"陌生人注册"，不加密链路。跨公网部署请先配对：
 
 ```bash
-# 控制机（master 监听已随 rao mcp 运行）：
+# 控制机（rao registry 已启动；pair 是本机管理命令，读 ~/.rao/admin-token）：
 rao pair --node <设备主机名>          # 打印一次性 6 位配对码（5 分钟有效）
 
 # 设备：
@@ -346,6 +354,25 @@ node rda_daemon.mjs start --master <控制机IP>:9700
 - 配对码一次性、绑定 nodeId、5 分钟过期；旧密钥配对轮换后立即失效。
 - Noise_IK 握手 prologue 绑定 nodeId；initiator 静态身份必须与登记公钥一致；
   握手重放（同 ephemeral 复用）与数据帧重放/篡改一律断链（fail-closed）。
+- **注册 ≠ 上线**（v1.1.9）：注册成功的连接要再用会话密钥发过一帧合法数据帧，
+  才成为该 nodeId 的在线链路并关闭旧连接。节点注册后立刻发一次 `ping` 作为
+  这一帧。重放抓来的握手能走完注册，但没有会话密钥、产生不了合法数据帧，
+  所以顶不掉在线节点的链路。
+- 同一个 goalId 只属于一组「发起方 → 目标」（否则 `GOAL_CONFLICT`）；只有该
+  goal 的执行端能往回发事件/回执，别的节点发来的一律丢弃。
+
+#### 撤销节点（v1.1.9）
+
+设备丢失或不再可信时：
+
+```bash
+rao revoke <nodeId>              # 断开其链路；该身份不能再注册（NODE_REVOKED）
+rao revoke <nodeId> --restore    # 反悔：放行同一把配对密钥
+```
+
+撤销状态随登记一起持久化（`~/.rao/nodes-noise.json` 的 `revoked: true`），
+Registry 重启后依然有效。被撤销的节点不会自己回来，恢复只有两条路：重新配对
+（新配对码，可换新密钥），或 `--restore`。
 
 ### 7.5 盲转发 relay（双方都无法被直连时）
 
@@ -491,6 +518,19 @@ cd ~/.rao/runtime && node rda_daemon.mjs stop && node rda_daemon.mjs start
 - 设备侧 `nc -vz <master-ip> 9700`
 - 主控防火墙放行 9700；跨公网请先建 VPN/隧道（v0.11 为 LAN 明文 + 令牌）
 - 令牌不一致会回 `AUTH_FAILED`：重新 `cat ~/.rao/master-token`
+- 注册被拒、消息里有 `is revoked`：该节点已被撤销。确认设备可信后
+  `rao revoke <nodeId> --restore`，或重新配对。
+- `rao pair` 报 `admin token mismatch` / `找不到管理令牌`：在 Registry 所在
+  机器上执行，并确认那边有 `~/.rao/admin-token`（v1.1.9 起不再用注册令牌）。
+- 节点日志显示 `registered with master` 但状态页是离线、派发报 `NODE_OFFLINE`：
+  连接还没被确认。设备上是 v1.1.8 及更早的运行时的话，注册后要等 15 秒才发
+  第一次心跳，这段时间内不可路由——升级设备上的 `src/runtime/*.mjs`（节点模式
+  不会自动下发运行时，需手工更新）。
+- 连接立刻被断开且没有报错：未注册的连接 10 秒内必须完成注册；单行超过
+  32 KiB（注册后 1 MiB）会被 `FRAME_TOO_LARGE` 断开；同一来源 IP 最多 32 条
+  并发连接（全局 1024），超出回 `RATE_LIMITED`。
+- 长时间静默后派发报 `RPC_TIMEOUT`：发起端链路已死。v1.1.9 起发起端每 15 秒
+  ping 一次，45 秒收不到 pong 自动重拨；更早的版本不会自愈，重启 `rao mcp`。
 
 ### 9.6 日志位置
 
@@ -534,6 +574,7 @@ ssh user@device "rm -rf ~/.rao/runtime"
 | 节点主控监听 | `0.0.0.0:9700`（settings.masterPort） |
 | 远端运行时目录 | `$HOME/.rao/runtime`（settings.rdaDir / 设备 rdaDir） |
 | 远端状态目录 | `$HOME/.rao/`（daemon.json / goals / master-token） |
+| Registry 所在机器状态目录 | `~/.rao/`（registry-noise.json / nodes-noise.json / nodes.json / master-token 注册令牌 / admin-token 管理令牌） |
 | 控制机运行记录 | `<项目>/runs/`（settings.runsDir） |
 | 注入备份 | `~/.rao/backups/` |
 | 注入清单 | `~/.rao/manifest.json` |

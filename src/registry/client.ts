@@ -7,6 +7,10 @@
  *
  * 角色位：本机以配对登记的角色注册（roles 来自 node-key.json，
  * 服务端权威校验）。INITIATOR 角色必须来自配对。
+ *
+ * 链路存活（v1.1.9）：注册后立即 ping，之后每 15s 一次；超过 pongTimeout
+ * 没有 pong 就重拨。linkAlive() 在第一个 pong 之后才为真——v1.1.9 的
+ * registry 把「已注册但没发过数据帧」的连接视为待确认，不路由、不替换旧链路。
  */
 import { connect, type Socket } from "node:net";
 import { createInterface } from "node:readline";
@@ -165,7 +169,11 @@ export class RegistryClient {
   private backoffMs = 500;
   private noiseKey: {
     priv: string; pub: string; masterPub: string;
-  } | null;
+  } | null = null;
+  private readonly heartbeatMs: number;
+  private readonly pongTimeoutMs: number;
+  /** last pong received on the current link (reset on every reconnect) */
+  private lastPongMs = 0;
 
   constructor(opts: {
     endpoint: string;           // "host:port"
@@ -176,6 +184,11 @@ export class RegistryClient {
       priv: string; pub: string; masterPub: string;
       roles?: string[];
     } | null;
+    /** link liveness (v1.1.9): ping every heartbeatMs; a link with no pong for
+     *  pongTimeoutMs is dropped and redialed. NOT an idle timeout — a quiet
+     *  link that answers pings is never closed (AGENTS.md §4.4). */
+    heartbeatMs?: number;
+    pongTimeoutMs?: number;
   }) {
     this.endpoint = opts.endpoint;
     this.nodeId = opts.nodeId;
@@ -184,10 +197,15 @@ export class RegistryClient {
     // 最小权限默认：角色以配对登记为准（服务端权威）；缺 roles 时
     // 不能默认索要 initiate
     this.roles = (opts.noiseKey?.roles as string[] | undefined) ?? ["execute"];
+    this.heartbeatMs = opts.heartbeatMs ?? 15_000;
+    this.pongTimeoutMs = opts.pongTimeoutMs ?? 45_000;
   }
 
   readonly roles: string[];
 
+  /** true once the registry has answered on this link (first pong): until then
+   *  the server treats the connection as registered-but-unconfirmed, so it is
+   *  not routable and would be replaced by the node's previous link. */
   linkAlive(): boolean {
     return this.connected && this.sock !== null && !this.sock!.destroyed;
   }
@@ -209,6 +227,8 @@ export class RegistryClient {
           const port = Number(portStr) || 9700;
           const sock = connect({ host: host || "127.0.0.1", port }, () => {
             sock.setNoDelay?.(true);
+            // 内核保活：对端整机消失（拔线/崩溃）时不会留下半开连接
+            sock.setKeepAlive?.(true, 10000);
           });
           this.sock = sock;
           const send = (obj: Record<string, unknown>): void => {
@@ -219,11 +239,31 @@ export class RegistryClient {
           rl.on("error", () => { /* socket error below */ });
           let registered = false;
           let pendingHandshake: ReturnType<typeof initiatorHandshake> | null = null;
+          let heartbeat: NodeJS.Timeout | null = null;
           const fail = (): void => {
+            if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
             this.connected = false;
             this.session = null;
             try { sock.destroy(); } catch { /* gone */ }
             resolveLink();
+          };
+          // 注册后立即 ping：在 v1.1.9 registry 上，第一帧合法数据帧才让这条
+          // 连接成为在线链路（confirm）；之后每 heartbeatMs 一次。只认 pong
+          // 是否回来——安静本身不触发重连。
+          const startHeartbeat = (): void => {
+            this.lastPongMs = Date.now();
+            if (heartbeat) clearInterval(heartbeat);
+            heartbeat = setInterval(() => {
+              if (Date.now() - this.lastPongMs > this.pongTimeoutMs) {
+                console.error(
+                  `[registry-client] no pong for ${this.pongTimeoutMs}ms; redialing`);
+                fail();
+                return;
+              }
+              send({ cmd: "ping" });
+            }, this.heartbeatMs);
+            heartbeat.unref?.();
+            send({ cmd: "ping" });
           };
           sock.on("error", (err) => { console.error(`[registry-client] sock error: ${err.message}`); fail(); });
           sock.on("close", () => fail());
@@ -244,8 +284,8 @@ export class RegistryClient {
                 this.session = res.session;
                 pendingHandshake = null;
                 registered = true;
-                this.connected = true;
                 this.backoffMs = 500;
+                startHeartbeat(); // connected flips on the first pong
               } catch (err) {
                 console.error(`[registry-client] handshake failed: ${(err as Error).message}; reply=${JSON.stringify(reply).slice(0, 160)}`);
                 fail();
@@ -275,8 +315,8 @@ export class RegistryClient {
                 return;
               }
               registered = true;
-              this.connected = true;
               this.backoffMs = 500;
+              startHeartbeat(); // connected flips on the first pong
               return;
             }
             this.dispatchInbound(JSON.parse(line) as Record<string, unknown>);
@@ -323,6 +363,12 @@ export class RegistryClient {
 
   private dispatchInbound(msg: Record<string, unknown>): void {
     const type = msg.type as string | undefined;
+    if (type === "pong") {
+      // the registry answered on this link: it is live (and was confirmed)
+      this.lastPongMs = Date.now();
+      this.connected = true;
+      return;
+    }
     if (type === "route-ack") {
       const id = msg.routeAckId as string | undefined;
       const w = id ? this.routeAckWaiters.get(id) : undefined;

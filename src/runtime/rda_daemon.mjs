@@ -39,6 +39,7 @@ import {
 } from "node:fs";
 import { hostname, platform, homedir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
@@ -241,15 +242,65 @@ function makeSend(sock) {
   };
 }
 
+/** 本地端口单行字节上限：认证前（auth 帧很小）/ 认证后（goal 带整份 plan） */
+const LINE_MAX_PREAUTH = 32 * 1024;
+const LINE_MAX_AUTHED = 1024 * 1024;
+
+/** 按行读取 + 长度上限。readline 会把一行无上限地缓冲，任何连上来的进程
+ *  （不需要 token）都能用它撑爆内存。未结束的部分和已结束的整行都按预算
+ *  检查——换行符与整行同段到达时，不存在「未结束的部分」可查。
+ *  被 TCP 分段切开的多字节 UTF-8 序列经 StringDecoder 拼回，不会变成 U+FFFD。 */
+function attachCappedLines(sock, limitBytes, onLine, onOverflow) {
+  const decoder = new StringDecoder("utf8");
+  let buf = "";
+  let pending = 0;
+  let overflowed = false;
+  const overflow = () => {
+    if (overflowed) return;
+    overflowed = true;
+    buf = "";
+    pending = 0;
+    onOverflow();
+  };
+  const drain = () => {
+    for (;;) {
+      const nl = buf.indexOf("\n");
+      if (nl < 0) break;
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      const lineBytes = Buffer.byteLength(line, "utf8");
+      pending -= lineBytes + 1;
+      if (lineBytes > limitBytes()) {
+        overflow();
+        return;
+      }
+      onLine(line);
+      if (overflowed || sock.destroyed) return;
+    }
+    if (pending > limitBytes()) overflow();
+  };
+  sock.on("data", (chunk) => {
+    if (overflowed || sock.destroyed) return;
+    pending += chunk.length;
+    buf += decoder.write(chunk);
+    drain();
+  });
+  sock.on("end", () => {
+    if (overflowed) return;
+    const rest = buf + decoder.end();
+    buf = "";
+    pending = 0;
+    if (rest.trim() && !sock.destroyed) onLine(rest);
+  });
+}
+
 function serveState(state, port) {
   const server = createServer((sock) => {
     sock.setNoDelay?.(true);
     const send = makeSend(sock);
     const liveGoalIds = new Set();
     let authed = false;
-    const rl = createInterface({ input: sock, terminal: false });
-    rl.on("error", () => { /* socket error already handled on sock */ });
-    rl.on("line", (raw) => {
+    const onLine = (raw) => {
       const line = raw.trim();
       if (!line) return;
       let msg;
@@ -346,7 +397,24 @@ function serveState(state, port) {
       } catch (err) {
         try { send({ type: "error", message: String(err?.message ?? err) }); } catch { return; }
       }
-    });
+    };
+    attachCappedLines(
+      sock,
+      () => (authed ? LINE_MAX_AUTHED : LINE_MAX_PREAUTH),
+      onLine,
+      () => {
+        log(`local client sent a line over the limit; closing`);
+        // end() flushes the error frame where destroy() may drop it; the
+        // backstop covers a client that never hangs up
+        try {
+          send({ type: "error", code: "FRAME_TOO_LARGE", message: "line too large" });
+          sock.end();
+        } catch { /* already gone */ }
+        setTimeout(() => {
+          try { sock.destroy(); } catch { /* already gone */ }
+        }, 1000).unref?.();
+      },
+    );
     sock.on("close", () => {
       // unsubscribe this connection's sends from any live goals
       for (const gid of liveGoalIds) {
@@ -452,6 +520,12 @@ async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey 
             } catch { /* socket error path handles the failure */ }
           }, every);
           heartbeat.unref?.();
+          // 注册后立刻 ping：v1.1.9 的 registry 把「已注册但没发过数据帧」的
+          // 连接视为待确认——不路由、也不替换该节点的旧链路。首帧就是它，
+          // 所以节点注册完即在线，而不是等一个心跳周期。
+          try {
+            send({ cmd: "ping" });
+          } catch { /* socket error path handles the failure */ }
         };
         sock.on("error", (err) => fail(
           `socket ${err.code ? err.code + " " : ""}${err.message}` +
@@ -614,10 +688,13 @@ async function masterLinkLoop(state, host, mport, enrollToken, nodeId, noiseKey 
       }
       // 进程级网络失效的可选自愈：连续多次 connect 失败后，用**子进程**
       // 探测 master。子进程是独立的授权上下文——若它通、本进程不通，
-      // 说明本进程网络被外部策略阻断（典型：企业零信任/EDR 对长期后台
-      // 进程回收授权）。此时以 exit(75) 交给 supervisor 重启新进程。
+      // 说明只有本进程的网络被阻断（进程级策略）。此时以 exit(75) 交给
+      // supervisor 重启新进程。
       // 必须用子进程：同进程新 socket 与坏 socket 共享进程级状态，
       // 探测必然一起失败，无法区分"网络真断"与"仅本进程被阻断"。
+      // 注意：macOS 后台节点连不上同网段 Registry 的真实根因是「本地网络
+      // 隐私」（NECP），它对子进程同样生效，这里不会触发——处置见
+      // docs/DEPLOYMENT.md §7.6。（此前注释写作"企业零信任/EDR"，不正确。）
       const selfhealFails = Number(process.env.RAO_LINK_SELFHEAL_FAILS ?? 8) || 8;
       if (process.env.RAO_LINK_SELFHEAL === "1" &&
           consecutiveConnectFails >= selfhealFails) {
