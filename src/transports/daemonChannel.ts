@@ -38,33 +38,48 @@ export abstract class DaemonChannelBase extends GoalChannelBase {
 
   async connectAndStart(goalObj: unknown, resume = false): Promise<this> {
     await this.openLink();
+    // from here every failure closes the link it opened: a channel that is
+    // thrown away without close() keeps its SSH connection until the daemon
+    // times out, one per failed attempt
+    const fail = (err: RaoError): never => {
+      this.close();
+      throw err;
+    };
     if (this.handshake === "direct") {
       this.sendLine({ cmd: "auth", token: this.token });
     }
     const ready = await this.stream.next(10000);
     if (!ready || ready.type !== "ready") {
-      throw new RaoError(
+      fail(new RaoError(
         ErrorCode.TransportLost,
         `daemon bridge not ready: ${JSON.stringify(ready)}`,
-      );
+      ));
     }
     if (resume) {
       this.sendLine({ cmd: "attach", goalId: this.goalId });
       const ack = await this.stream.next(10000);
       if (!ack || ack.type !== "attached") {
-        throw new RaoError(
-        ErrorCode.TransportLost,
-        `attach failed: ${JSON.stringify(ack)}`,
-      );
+        // "unknown goalId": the executor restarted or dropped the goal. No
+        // retry can bring it back, so it is not reported as a link problem.
+        if (ack?.type === "error" && /unknown goalId/.test(String(ack.message ?? ""))) {
+          fail(new RaoError(
+            ErrorCode.GoalNotFound,
+            `executor no longer has goal ${this.goalId}`,
+          ));
+        }
+        fail(new RaoError(
+          ErrorCode.TransportLost,
+          `attach failed: ${JSON.stringify(ack)}`,
+        ));
       }
     } else {
       this.sendLine({ cmd: "submit", goal: goalObj });
       const ack = await this.stream.next(10000);
       if (!ack || ack.type !== "ack") {
-        throw new RaoError(
-        ErrorCode.TransportLost,
-        `submit failed: ${JSON.stringify(ack)}`,
-      );
+        fail(new RaoError(
+          ErrorCode.TransportLost,
+          `submit failed: ${JSON.stringify(ack)}`,
+        ));
       }
     }
     this.startPump();

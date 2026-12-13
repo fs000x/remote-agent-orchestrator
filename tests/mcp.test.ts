@@ -14,6 +14,14 @@ import { DeviceRegistry } from "../src/devices.js";
 import { buildRaoServer } from "../src/mcp/server.js";
 import { emptyResult } from "../src/orchestrator.js";
 
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(pred: () => boolean, ms = 5000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!pred() && Date.now() < deadline) await sleep(10);
+  expect(pred()).toBe(true);
+}
+
 /* ---------------- shared fakes ---------------- */
 
 const TERM_EVENTS: Record<string, string> = {
@@ -448,10 +456,14 @@ describe("MCP server tools (InMemoryTransport)", () => {
     const r1 = await call(client, "remote_dispatch", args);
     expect(r1.dispatches).toHaveLength(1);
     const gid1 = r1.dispatches[0].goalId;
+    // "running" is written to disk before the session is opened, so the
+    // session follows the receipt by a tick (DESIGN-V2 §15.1)
+    await waitFor(() => transport.opened.length === 1);
 
     // same key + same params -> same receipt (no second dispatch)
     const r2 = await call(client, "remote_dispatch", { ...args });
     expect(r2.dispatches[0].goalId).toBe(gid1);
+    await sleep(100);
     expect(transport.opened).toHaveLength(1); // only executed once
 
     // same key + CHANGED params -> fingerprint-mismatch rejection
@@ -467,17 +479,18 @@ describe("MCP server tools (InMemoryTransport)", () => {
       operationId: "op-dispatch-2",
     });
     expect(r4.dispatches[0].goalId).not.toBe(gid1);
-    expect(transport.opened).toHaveLength(2);
+    await waitFor(() => transport.opened.length === 2);
   });
 
   it("remote_status/steer/cancel/collect flow", async () => {
-    const { client } = await startClient();
+    const { client, orch } = await startClient();
     const d = await call(client, "remote_dispatch", {
       operationId: "op-flow-1",
       deviceIds: ["d1"],
       goal: mkMcpGoal("flow-test"),
     });
     const gid = d.dispatches[0].goalId;
+    await orch.getRun(gid)!.waitTerminal(5000);
 
     const st = await call(client, "remote_status", { goalId: gid });
     expect(st.goalId).toBe(gid);
