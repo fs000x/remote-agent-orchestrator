@@ -18,6 +18,7 @@ import {
 } from "./agents.js";
 import { remoteHashes } from "./provision.js";
 import { startMcp } from "./mcp/server.js";
+import { runCore } from "./core/main.js";
 import {
   RegistryServer, isLoopbackAddress, registryAdminTokenPath, registryTokenPath,
 } from "./registry/server.js";
@@ -495,6 +496,14 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     .action(async (nodeId: string, opts: { restore: boolean; registry?: string }) => {
       process.exitCode = await cmdRevoke(
         nodeId, opts.restore, opts.registry ?? registryEndpoint());
+    });
+
+  program
+    .command("core")
+    .description("启动 rao core：每台机器一个的常驻进程（本地 API、MCP、节点链路、goal 与回执）")
+    .option("--quiet", "除错误外不输出（服务管理器托管时用）", false)
+    .action(async (opts: { quiet: boolean }) => {
+      process.exitCode = await runCore({ quiet: opts.quiet });
     });
 
   program

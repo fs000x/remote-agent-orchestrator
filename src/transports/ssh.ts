@@ -118,6 +118,10 @@ export class SshTransport implements Transport {
   }
 
   /** spawn mode cannot resume */
+  canResume(): boolean {
+    return false;
+  }
+
   async openResumeSession(): Promise<never> {
     throw new RaoError(ErrorCode.TransportLost, "spawn mode cannot resume", true);
   }

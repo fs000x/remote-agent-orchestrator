@@ -127,6 +127,8 @@ export const ErrorCode = {
   NodeRevoked: "NODE_REVOKED",
   // v2 core: local API and lifecycle
   CoreDraining: "CORE_DRAINING",
+  /** an operationId reused with different parameters (AGENTS.md §5) */
+  OperationIdConflict: "OPERATION_ID_CONFLICT",
   LocalTokenInvalid: "LOCAL_TOKEN_INVALID",
   OriginRejected: "ORIGIN_REJECTED",
   InternalError: "INTERNAL_ERROR",

@@ -26,6 +26,7 @@ import { EventEmitter } from "node:events";
 import { ErrorCode, LIMITS, RaoError } from "../protocol.js";
 import type { GoalChannel } from "../orchestrator.js";
 import type { RaoEvent } from "../protocol.js";
+import type { DeviceRecord } from "../devices.js";
 import { initiatorHandshake } from "../runtime/noise.mjs";
 
 export interface RegistryNodeInfo {
@@ -34,6 +35,30 @@ export interface RegistryNodeInfo {
   online: boolean;
   peer: string;
   capabilities: Record<string, unknown>;
+}
+
+/** a node of the server's directory as the device registry knows devices
+ *  (merged into the directory by whoever holds the link) */
+export function registryNodeToRecord(info: RegistryNodeInfo): DeviceRecord {
+  const caps = (info.capabilities ?? {}) as Record<string, unknown>;
+  const roles = info.roles ?? [];
+  return {
+    id: info.nodeId,
+    host: (caps.host as string) ?? info.peer,
+    port: null,
+    user: caps.user as string | undefined,
+    workspace: caps.workspace as string | undefined,
+    transport: "node",
+    source: "registry",
+    maxConcurrentGoals:
+      (caps.maxConcurrentGoals as number | undefined) ?? 2,
+    online: info.online,
+    execution: {
+      executor: roles.includes("execute"),
+      initiator: roles.includes("initiate"),
+      is_agent: false,
+    },
+  };
 }
 
 export type LinkState = "offline" | "connecting" | "registered" | "live";

@@ -167,7 +167,11 @@ export class SshDaemonTransport implements Transport {
     const rd = this.devRdaDir(device);
     const r = await ensureRda(device, rd);
     if ("error" in r && r.error) {
-      throw new RaoError(ErrorCode.HostOffline, `provision failed: ${r.error}`, true);
+      // `unreachable` tells AutoSshTransport not to fall back to spawn mode:
+      // spawn would fail the same way, and the device must stay attachable
+      throw new RaoError(
+        ErrorCode.HostOffline, `provision failed: ${r.error}`, true, { unreachable: true },
+      );
     }
     const { stdout } = await sshExec(device, probeCommand(rd), 15000);
     const reason = restartReason(

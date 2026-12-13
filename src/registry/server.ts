@@ -1082,13 +1082,22 @@ export class MultiTransport implements Transport {
     return t.openSession(goalId, device, goal);
   }
 
+  canResume(device: DeviceRecord): boolean {
+    const t = this.forDevice(device);
+    return typeof t?.openResumeSession === "function" && t.canResume?.(device) !== false;
+  }
+
   async openResumeSession(
     goalId: string,
     device: DeviceRecord,
   ): Promise<GoalChannel> {
     const t = this.forDevice(device);
-    if (!t?.openResumeSession) {
-      throw new Error(`transport cannot resume for device ${device.id}`);
+    if (!t?.openResumeSession || t.canResume?.(device) === false) {
+      // not a link problem: nothing is ever going to attach this goal
+      throw new (await import("../protocol.js")).RaoError(
+        ErrorCode.GoalNotFound,
+        `transport cannot re-attach goals on ${device.id}`,
+      );
     }
     return t.openResumeSession(goalId, device);
   }

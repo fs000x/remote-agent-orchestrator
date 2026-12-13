@@ -21,7 +21,7 @@
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { writeFileAtomic } from "./core/jsonfile.js";
-import { LIMITS } from "./protocol.js";
+import { ErrorCode, LIMITS, RaoError } from "./protocol.js";
 
 export type ReceiptStatus = "pending" | "accepted" | "rejected" | "unknown";
 
@@ -61,6 +61,15 @@ export function fingerprint(params: unknown): string {
   return createHash("sha256")
     .update(JSON.stringify(params, sortedReplacer))
     .digest("hex");
+}
+
+/** The one rejection the ledger has. Not retryable: the caller must either
+ *  resend the ORIGINAL parameters or pick a fresh operationId. */
+function conflict(operationId: string): RaoError {
+  return new RaoError(
+    ErrorCode.OperationIdConflict,
+    `operationId ${operationId} was already used with different parameters (fingerprint mismatch); use a fresh operationId`,
+  );
 }
 
 function sortedReplacer(_key: string, value: unknown): unknown {
@@ -126,11 +135,7 @@ export class OperationLedger {
     const fp = fingerprint(params);
     const old = this.live(operationId);
     if (old) {
-      if (old.fingerprint !== fp) {
-        throw new Error(
-          `operationId ${operationId} was already used with different parameters (fingerprint mismatch); use a fresh operationId`,
-        );
-      }
+      if (old.fingerprint !== fp) throw conflict(operationId);
       return old.receipt;
     }
     return undefined;
@@ -178,11 +183,7 @@ export class OperationLedger {
     const fp = fingerprint(params);
     const old = this.live(operationId);
     if (old) {
-      if (old.fingerprint !== fp) {
-        throw new Error(
-          `operationId ${operationId} was already used with different parameters (fingerprint mismatch); use a fresh operationId`,
-        );
-      }
+      if (old.fingerprint !== fp) throw conflict(operationId);
       if (old.pending) {
         return (await old.pending) as unknown as T & {
           operationId: string;

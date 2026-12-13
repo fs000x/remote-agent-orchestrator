@@ -98,6 +98,10 @@ export interface Transport {
   ): Promise<GoalChannel>;
   /** daemon-mode reconnect: replays the goal's buffered events */
   openResumeSession?(goalId: string, device: DeviceRecord): Promise<GoalChannel>;
+  /** false when openResumeSession exists but can never work for this device
+   *  (a spawn-only transport, say). Recovery then fails the goal at once
+   *  instead of retrying for its whole budget. */
+  canResume?(device: DeviceRecord): boolean;
   /** idempotent runtime preparation (provision compares codeHash) */
   provision?(device: DeviceRecord): Promise<unknown>;
   /** control-plane steer/cancel on a fresh connection (immune to bridge state) */
@@ -375,7 +379,8 @@ const UNASK_KINDS = ["progress", "milestone", "step_result", "recon", "warning"]
  *  goal so a reconnecting client can resume after the last seq it saw */
 export interface RunLogEntry {
   seq: number;
-  type: "state" | "event";
+  /** "done": the run is final and its record is on disk */
+  type: "state" | "event" | "done";
   state?: RunStateValue;
   event?: RaoEvent;
 }
@@ -550,7 +555,8 @@ export class GoalRun {
   private async recoverLoop(): Promise<void> {
     try {
       await this.orch.withSlot(this, async () => {
-        if (!this.orch.transport.openResumeSession) {
+        const t = this.orch.transport;
+        if (!t.openResumeSession || t.canResume?.(this.device) === false) {
           this.error = "this transport cannot re-attach goals; the result is unknown";
           this.setState("failed");
           return;
@@ -659,23 +665,23 @@ export class GoalRun {
         const backoff = Math.min(1_000 * Math.max(0, attempt - 1), 15_000);
         // an attempt that could only start after the budget is not started
         if (Date.now() >= this.recoverUntilMs || Date.now() + backoff >= this.recoverUntilMs) {
-          this.error =
-            `recovery budget exhausted after ${fmtDuration(this.orch.recoveryBudgetMs)}: ` +
-            "could not re-attach to the executor; the result is unknown";
           this.setState("failed");
           // forceCancel records its reason as the error: pass the real one,
           // and tell the executor to stop in case it is running the goal
-          await this.forceCancel(this.error);
+          await this.forceCancel(
+            `recovery budget exhausted after ${fmtDuration(this.orch.recoveryBudgetMs)}: ` +
+            "could not re-attach to the executor; the result is unknown",
+          );
           return;
         }
-        await sleep(backoff);
+        await this.pause(backoff);
       } else {
         if (attempt > this.orch.resumeMax) {
           this.error = `resume budget exhausted after ${attempt} attempts`;
           this.setState("failed");
           return;
         }
-        await sleep(Math.min(LIMITS.resumeBackoffMs * attempt, LIMITS.resumeBackoffCapMs));
+        await this.pause(Math.min(LIMITS.resumeBackoffMs * attempt, LIMITS.resumeBackoffCapMs));
       }
       if (!this.orch.transport.openResumeSession) continue;
       try {
@@ -685,14 +691,11 @@ export class GoalRun {
           this.device,
         );
       } catch (err) {
-        if (
-          err instanceof RaoError &&
-          err.code === ErrorCode.GoalNotFound
-        ) {
-          // the executor says the goal is gone — it restarted or dropped it.
-          // No retry can bring it back, so this is not a link problem.
-          this.error =
-            `executor no longer has this goal (${err.message}); the result is unknown`;
+        if (err instanceof RaoError && err.code === ErrorCode.GoalNotFound) {
+          // the executor says the goal is gone — it restarted or dropped it —
+          // or nothing could ever attach it again. No retry helps, so this is
+          // not reported as a link problem.
+          this.error = `${err.message}; the result is unknown`;
           this.setState("failed");
           return;
         }
@@ -703,18 +706,26 @@ export class GoalRun {
 
   /** an event reached the run: record it for local subscribers */
   private noteEvent(ev: RaoEvent): void {
-    this.pushLog({ type: "event", event: ev });
-    this.emitSafe("event", ev);
+    this.emitSafe("log", this.pushLog({ type: "event", event: ev }));
   }
 
-  private pushLog(entry: Omit<RunLogEntry, "seq">): void {
+  private pushLog(entry: Omit<RunLogEntry, "seq">): RunLogEntry {
     // seq counts every entry ever added, so it keeps growing across trims;
     // a client asking for a seq that was trimmed gets a snapshot instead
     const seq = (this.log[this.log.length - 1]?.seq ?? 0) + 1;
-    this.log.push({ seq, ...entry });
+    const full: RunLogEntry = { seq, ...entry };
+    this.log.push(full);
     if (this.log.length > LIMITS.eventBuffer) {
       this.log.splice(0, this.log.length - LIMITS.eventBuffer);
     }
+    return full;
+  }
+
+  /** every state change and every event of this goal from now on, in order.
+   *  Returns the unsubscribe. (SSE, UI, tests.) */
+  subscribe(fn: (entry: RunLogEntry) => void): () => void {
+    this.wake.on("log", fn);
+    return () => { this.wake.off("log", fn); };
   }
 
   /** a subscriber must not be able to break the goal's pump */
@@ -722,6 +733,21 @@ export class GoalRun {
     for (const fn of this.wake.listeners(event)) {
       try { fn(arg); } catch { /* subscriber bug */ }
     }
+  }
+
+  /** wait before the next attach, unless the goal is decided meanwhile
+   *  (cancelled, or timed out by drain) — a 15 s backoff must not hold up
+   *  a core that is stopping */
+  private pause(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer);
+        this.wake.off("log", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      this.wake.on("log", done);
+    });
   }
 
   /** returns true when a terminal `result` event was applied */
@@ -794,10 +820,12 @@ export class GoalRun {
 
   setState(s: RunStateValue): void {
     if (isTerminalState(this.state)) return; // sticky: first decision wins
+    // an event of a kind that maps to the current state ("running") is not a
+    // change: the log records transitions, not restatements
+    if (this.state === s) return;
     this.state = s;
     if (isTerminalState(s)) this.finishedMs = Date.now();
-    this.pushLog({ type: "state", state: s });
-    this.emitSafe("state", s);
+    this.emitSafe("log", this.pushLog({ type: "state", state: s }));
     // a terminal decision is on disk the moment it is made; anything else
     // follows within a second (DESIGN-V2 §15.1)
     this.orch.persist(this, isTerminalState(s));
@@ -931,6 +959,8 @@ export class GoalRun {
     this.chan?.close();
     await this.orch.persistNow(this);
     this.finalized = true;
+    // last entry of the log: tells a stream subscriber there is no more
+    this.emitSafe("log", this.pushLog({ type: "done", state: this.state }));
     this.emitSafe("finalized", this.state);
     this.orch.sweep();
   }
@@ -1524,34 +1554,51 @@ export class Orchestrator {
    *  re-attached — never re-dispatched, the executor already has it; one
    *  that never left this machine ("queued") is failed, since nobody will
    *  ever run it. A DAG does not survive a restart: its dispatched nodes are
-   *  recovered as single goals, the rest are marked skipped. */
-  async recover(): Promise<{ resumed: string[]; failed: string[]; unreadable: string[]; dagsInterrupted: number }> {
-    const out = { resumed: [] as string[], failed: [] as string[], unreadable: [] as string[], dagsInterrupted: 0 };
+   *  recovered as single goals, the rest are marked skipped.
+   *
+   *  Safe to call again: a goal already picked up is skipped, a DAG already
+   *  marked is left alone. With `deferUnknown`, a goal whose device is not
+   *  in the directory yet is left on disk for a later pass — the node
+   *  directory of a core that starts before its server answers fills in
+   *  later, and the device is not "gone" just because the link is down. */
+  async recover(opts: { deferUnknown?: boolean } = {}): Promise<{
+    resumed: string[]; failed: string[]; deferred: string[];
+    unreadable: string[]; dagsInterrupted: number;
+  }> {
+    const out = {
+      resumed: [] as string[], failed: [] as string[], deferred: [] as string[],
+      unreadable: [] as string[], dagsInterrupted: 0,
+    };
     const { records, unreadable } = await this.runStore.listGoalRecords();
     // exist but cannot be read by this version: left alone and reported
     out.unreadable.push(...unreadable);
     for (const rec of records) {
-      if (isTerminalState(rec.state)) continue;
+      const goalId = rec.goal.goalId;
+      if (isTerminalState(rec.state) || this.runs.has(goalId)) continue;
       if (rec.state === "queued") {
         const run = GoalRun.abandon(rec,
           "core restarted before this goal was dispatched; dispatch it again with a fresh operationId", this);
-        this.runs.set(run.goalId, run);
+        this.runs.set(goalId, run);
         await run.thread;
-        out.failed.push(rec.goal.goalId);
+        out.failed.push(goalId);
         continue;
       }
       const device = this.registry.get(rec.device.id);
       if (!device) {
+        if (opts.deferUnknown) {
+          out.deferred.push(goalId);
+          continue;
+        }
         const run = GoalRun.abandon(rec,
           `device ${rec.device.id} is no longer configured; the result is unknown`, this);
-        this.runs.set(run.goalId, run);
+        this.runs.set(goalId, run);
         await run.thread;
-        out.failed.push(rec.goal.goalId);
+        out.failed.push(goalId);
         continue;
       }
       const run = GoalRun.resume(rec, device, this);
-      this.runs.set(run.goalId, run);
-      out.resumed.push(run.goalId);
+      this.runs.set(goalId, run);
+      out.resumed.push(goalId);
     }
     out.dagsInterrupted = await this.recoverDags();
     return out;
@@ -1673,10 +1720,14 @@ export class Orchestrator {
         continue;
       }
       await run.waitTerminal(Math.max(500, deadline - Date.now()));
+      // a goal still under way when the wait runs out is "pending", not a
+      // failure: the caller asks again (DESIGN-V2 §9.2)
+      const settled = run.isTerminal();
       matrix.push({
         goalId,
         deviceId: run.goal.deviceId,
-        status: run.result?.status ?? run.state,
+        status: settled ? (run.result?.status ?? run.state) : "pending",
+        ...(settled ? {} : { runState: run.state }),
         summary: run.result?.summary ?? run.error,
         steps: run.result?.steps ?? [],
         artifacts: run.result?.artifacts ?? [],
@@ -1692,8 +1743,9 @@ export class Orchestrator {
         ["success", "partial"].includes(String(m.status)),
       ).length,
       failCount: matrix.filter(
-        (m) => !["success", "partial", "unknown"].includes(String(m.status)),
+        (m) => !["success", "partial", "unknown", "pending"].includes(String(m.status)),
       ).length,
+      pendingCount: matrix.filter((m) => m.status === "pending").length,
     };
     try {
       report.reportFile = await this.runStore.saveReport(report);

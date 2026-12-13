@@ -83,9 +83,11 @@ const Shape = z
   })
   .strict();
 
+// fixed key order, so a file written from a partial config reads the same
+// as one written from a complete one
 export const CoreConfigSchema = Shape.transform((cfg) => ({
   ...cfg,
-  node: { ...cfg.node, name: cfg.node.name ?? defaultNodeId() },
+  node: { name: cfg.node.name ?? defaultNodeId(), roles: cfg.node.roles },
 }));
 
 export type CoreConfig = z.infer<typeof CoreConfigSchema>;

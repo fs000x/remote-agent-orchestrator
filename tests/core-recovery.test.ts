@@ -16,170 +16,16 @@ import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  Orchestrator, type GoalChannel, type GoalRecord, type Transport,
-} from "../src/orchestrator.js";
+import { Orchestrator, type GoalRecord } from "../src/orchestrator.js";
 import { DeviceRegistry } from "../src/devices.js";
 import { OperationLedger, fingerprint } from "../src/ledger.js";
 import { ErrorCode, RaoError, type RaoEvent } from "../src/protocol.js";
 import { statePaths } from "../src/core/paths.js";
 import { cleanupState } from "../src/core/state.js";
 
-/* ---------------- fakes ---------------- */
-
-/** a goal's event buffer on the "executor"; it outlives any core process */
-class ExecGoal {
-  events: RaoEvent[] = [];
-  seqs: number[] = [];
-  live = new Set<FakeChannel>();
-
-  constructor(readonly goalId: string) {}
-
-  push(kind: RaoEvent["kind"], data: Record<string, unknown>): void {
-    this.seqs.push(this.seqs.length + 1);
-    this.events.push({ protocol: "rao/1", kind, goalId: this.goalId, ts: Date.now(), data });
-    for (const ch of this.live) ch.wake();
-  }
-}
-
-class FakeChannel implements GoalChannel {
-  events: RaoEvent[] = [];
-  event_seqs: Array<number | null> = [];
-  stderr_text: string[] = [];
-  exit_code: number | null = null;
-  killed = false;
-  closed = false;
-  supports_resume = true;
-  private waiters: Array<{
-    since: number;
-    resolve: (v: [RaoEvent | null, number]) => void;
-    timer: NodeJS.Timeout;
-  }> = [];
-
-  constructor(
-    readonly goalId: string,
-    private readonly goal: ExecGoal,
-  ) {
-    goal.live.add(this);
-  }
-
-  /** the executor produced something: catch up, one event per waiter */
-  wake = (): void => {
-    while (this.events.length < this.goal.events.length) {
-      this.events.push(this.goal.events[this.events.length]!);
-      this.event_seqs.push(this.goal.seqs[this.event_seqs.length]!);
-    }
-    const w = this.waiters[0];
-    if (w && this.events.length > w.since) {
-      clearTimeout(w.timer);
-      this.waiters.shift();
-      w.resolve([this.events[w.since]!, w.since + 1]);
-    }
-  };
-
-  waitEvent(since: number, timeoutMs: number): Promise<[RaoEvent | null, number]> {
-    this.wake();
-    if (this.events.length > since) {
-      return Promise.resolve([this.events[since]!, since + 1]);
-    }
-    if (this.closed) return Promise.resolve([null, since]);
-    return new Promise((resolve) => {
-      const entry = {
-        since,
-        resolve,
-        timer: setTimeout(() => {
-          this.waiters = this.waiters.filter((x) => x !== entry);
-          resolve([null, since]);
-        }, timeoutMs),
-      };
-      this.waiters.push(entry);
-    });
-  }
-
-  writeLine(): boolean { return !this.closed; }
-  alive(): boolean { return !this.closed && this.exit_code === null; }
-  kill(): void { this.killed = true; this.exit_code = 137; }
-
-  close(): void {
-    this.closed = true;
-    this.goal.live.delete(this);
-    for (const w of this.waiters) clearTimeout(w.timer);
-    this.waiters = [];
-  }
-
-  waitExit(timeoutMs: number): Promise<number | null> {
-    if (this.exit_code !== null) return Promise.resolve(this.exit_code);
-    return new Promise((resolve) => setTimeout(() => resolve(this.exit_code), timeoutMs));
-  }
-}
-
-/** the executor side, shared by every core process of a test */
-class Executor {
-  goals = new Map<string, ExecGoal>();
-  steers: Array<{ goalId: string; payload: Record<string, unknown> }> = [];
-  opens = 0;
-  attaches = 0;
-  /** while set, every attach fails with this error (device offline) */
-  offline: Error | null = null;
-
-  transport(): Transport {
-    const ex = this;
-    return {
-      async openSession(goalId) {
-        ex.opens++;
-        const g = new ExecGoal(goalId);
-        g.push("started", {});
-        ex.goals.set(goalId, g);
-        return new FakeChannel(goalId, g);
-      },
-      async openResumeSession(goalId) {
-        ex.attaches++;
-        if (ex.offline) throw ex.offline;
-        const g = ex.goals.get(goalId);
-        // what the real daemon answers for a goal it no longer has
-        if (!g) throw new RaoError(ErrorCode.GoalNotFound, "executor no longer has goal");
-        return new FakeChannel(goalId, g);
-      },
-      async steer(_device, goalId, payload) {
-        ex.steers.push({ goalId, payload });
-        const g = ex.goals.get(goalId);
-        if (!g) return false;
-        if (payload.type === "cancel" && !g.events.some((e) => e.kind === "result")) {
-          g.push("result", {
-            status: "cancelled", summary: String(payload.reason ?? "cancelled"),
-            steps: [], artifacts: [], assumptions: [], steerNotes: [], metrics: {},
-          });
-        }
-        return true;
-      },
-    };
-  }
-}
-
-const SUCCESS = (summary: string) => ({
-  status: "success", summary,
-  steps: [], artifacts: [], assumptions: [], steerNotes: [],
-  metrics: { stepAttempts: 1, retries: 0, durationMs: 1 },
-});
-
-function mkGoal(over: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
-    protocol: "rao/1",
-    objective: "do the thing",
-    agent: "builtin",
-    plan: { planner: "main-agent", steps: [{ id: "s1", type: "shell", command: "echo hi" }] },
-    constraints: { timeoutMs: 15_000 },
-    ...over,
-  };
-}
-
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-
-async function waitFor(pred: () => boolean, ms: number, what: string): Promise<void> {
-  const deadline = Date.now() + ms;
-  while (!pred() && Date.now() < deadline) await sleep(10);
-  expect(pred(), what).toBe(true);
-}
+import {
+  Executor, SUCCESS, mkGoal, sleep, waitFor,
+} from "./helpers/executor.js";
 
 /* ---------------- harness ---------------- */
 
@@ -398,7 +244,7 @@ describe("§15.1 restart recovery", () => {
     const run = orch.getRun("g-lost")!;
     await run.waitTerminal(10_000);
     expect(run.state).toBe("failed");
-    expect(String(run.error)).toMatch(/no longer has this goal/);
+    expect(String(run.error)).toMatch(/no longer has goal/);
     expect(Date.now() - t0).toBeLessThan(3000);
   });
 

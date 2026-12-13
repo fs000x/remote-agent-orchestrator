@@ -30,7 +30,9 @@ import { ErrorCode, PROTOCOL_VERSION, RaoError } from "../protocol.js";
 import { SshTransport } from "../transports/ssh.js";
 import { SshDaemonTransport } from "../transports/sshDaemon.js";
 import { MultiTransport, RegistryTransport } from "../registry/server.js";
-import { RegistryClient, type RegistryNodeInfo } from "../registry/client.js";
+import { NodeLink as RegistryClient, registryNodeToRecord, type RegistryNodeInfo } from "../core/nodelink.js";
+/** kept for the v1 import path */
+export { registryNodeToRecord };
 import { registryTokenPath } from "../registry/server.js";
 import { globalLedger } from "../ledger.js";
 import { RAO_VERSION } from "../version.js";
@@ -58,29 +60,6 @@ function jsonErr(err: unknown): { content: Array<{ type: "text"; text: string }>
       ? { error: err.message, code: err.code, retryable: err.retryable }
       : { error: String((err as Error)?.message ?? err) };
   return { content: [{ type: "text", text: JSON.stringify(payload, null, 1) }] };
-}
-
-/** registry 节点清单 → DeviceRecord（合并进设备目录） */
-export function registryNodeToRecord(info: RegistryNodeInfo): DeviceRecord {
-  const caps = (info.capabilities ?? {}) as Record<string, unknown>;
-  const roles = info.roles ?? [];
-  return {
-    id: info.nodeId,
-    host: (caps.host as string) ?? info.peer,
-    port: null,
-    user: caps.user as string | undefined,
-    workspace: caps.workspace as string | undefined,
-    transport: "node",
-    source: "registry",
-    maxConcurrentGoals:
-      (caps.maxConcurrentGoals as number | undefined) ?? 2,
-    online: info.online,
-    execution: {
-      executor: roles.includes("execute"),
-      initiator: roles.includes("initiate"),
-      is_agent: false,
-    },
-  };
 }
 
 export interface RaoServerOptions {
