@@ -80,17 +80,21 @@ describe("jsonfile", () => {
     }
   });
 
-  it("a failed rename removes the tmp file and rethrows", async () => {
+  it("a failed rename removes the tmp file and rethrows; nothing else is touched", async () => {
     const file = join(root, "file");
     await writeFileAtomic(file, "x");
     const target = join(root, "dir-with-content");
     await writeFileAtomic(join(target, "keep"), "k");
-    const t0 = Date.now();
-    await expect(renameWithRetries(file, target, 3, 10)).rejects.toThrow();
-    // it really retried: 10 ms + 20 ms of backoff before giving up
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(25);
+    // renaming a file onto a directory is not a transient error on any
+    // platform (EPERM on Windows, EISDIR on Linux): no retry, just rethrow.
+    // The retry itself is covered by tests/jsonfile-rename.test.ts.
+    await expect(renameWithRetries(file, target)).rejects.toThrow();
     expect(existsSync(file)).toBe(true);
     expect(readFileSync(join(target, "keep"), "utf8")).toBe("k");
+
+    // what writeFileAtomic does when its rename fails for good
+    await expect(writeFileAtomic(target, "nope")).rejects.toThrow();
+    expect(readdirSync(root).sort()).toEqual(["dir-with-content", "file"]);
   });
 
   it("parseJsonStrict reports the line and column of a syntax error", () => {
