@@ -14,7 +14,7 @@ import { createInterface } from "node:readline";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   MultiTransport, RegistryServer, RegistryTransport,
 } from "../src/registry/server.js";
@@ -624,6 +624,33 @@ describe("registry: pre-registration hygiene", () => {
     expect(node.closed).toBe(false);
     expect(registry.nodeAlive("node-idle")).toBe(true);
     node.destroy();
+  }, 15000);
+
+  it("a one-shot that hangs up is not reported as a pre-auth timeout later", async () => {
+    registry.stop();
+    registry = new RegistryServer({
+      port: 0, noiseStatic: x25519Generate(), preAuthTimeoutMs: 200,
+    });
+    port = await registry.start(0);
+    const logged: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((m?: unknown) => {
+      logged.push(String(m));
+    });
+    try {
+      const pc = await oneShot(port, {
+        cmd: "pair-create", adminToken: registry.adminToken, nodeId: "node-os",
+      });
+      expect(pc?.type).toBe("pair-code");
+      // well past the guard: the closed connection must not be logged
+      await sleep(600);
+      expect(logged.filter((m) => m.includes("no register"))).toEqual([]);
+      // while a connection that really never registered still is
+      const silent = rawPeer(port);
+      await waitUntil(() => silent.sock.destroyed, 2000, "silent connection closed");
+      expect(logged.filter((m) => m.includes("no register"))).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
   }, 15000);
 
   it("lines are capped: 32 KiB before register, 1 MiB after (FRAME_TOO_LARGE)", async () => {

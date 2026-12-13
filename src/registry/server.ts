@@ -724,6 +724,9 @@ export class RegistryServer {
       },
     );
     sock.on("close", () => {
+      // one-shots and rejections never register: their guard would otherwise
+      // fire long after the connection is gone and log a bogus timeout
+      clearTimeout(preAuthGuard);
       if (nodeId) {
         const node = this.nodes.get(nodeId);
         if (node && node.sock === sock) {
