@@ -26,3 +26,4 @@ jobs:
       # behave the same everywhere — DESIGN-V2 §19 P1)
       - run: node scripts/core-verify.mjs
       - run: node scripts/cli-verify.mjs
+      - run: node scripts/cluster-verify.mjs

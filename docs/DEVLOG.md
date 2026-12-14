@@ -593,3 +593,62 @@
     → 记录 `done`（origin `rao-run`）→ `rao status` → `rao stop` 全通过。
 - CI 矩阵已写入 `.github/workflows/ci.yml`（三平台 + 两个进程闸门），尚未在
   GitHub 上运行；**macOS 未本地验证**。
+
+## v2 P2 (2026-12-14) — rao-link/2、rao server、join bundle、executor 进 core、删 SSH
+
+> 设计见 `docs/DESIGN-V2.md` §6–§11、§14、§17、§18；逐项实施结果见 §19.4。
+> 两个提交：代码（链路/服务端/bundle/管理/executor/join/migrate/移除清单）+
+> 规范与文档（AGENTS.md §17.1、TEST-POLICY §17.2、CI 加 `cluster-verify.mjs`）。
+
+### 形状
+
+- **链路**：`NodeLink` 与 `RegistryServer` 升 `rao-link/2`。Noise_IK v2
+  （prologue 绑定 nodeId），token/roles/caps/version 只在加密载荷里；首次登记凭
+  bundle token，之后公钥必须与登记一致；`confirm` → `ready` 才替换旧连接，未确认
+  5 秒销毁；被替换的一侧 `conflict` 10 分钟；`revoked` 永久停止；v1 节点回
+  `LINK_VERSION_UNSUPPORTED` 并入审计。server 心跳 30 s / 90 s，节点 ping
+  15 s / 45 s，退避 0.5→30 s 带抖动。
+- **server 状态**（数据目录 `~/.rao/server`）：`server-key.json`、`nodes.json`、
+  `bundles.json`（只存 token 的 sha256）、`local-admin.token`、`audit.log`
+  （JSON Lines 10 MB×5）、`server.json`。`rao server init|status|nodes|bundle|
+  revoke|admin-reset|audit`；`rao-server` 入口；`rao registry` 别名。
+- **管理帧**：`admin` 角色节点经链路，或回环 `local-admin` 连接；op 覆盖
+  overview / nodes.list / nodes.revoke / bundles.create|list|revoke / goals.list /
+  audit.tail；`bundles.create` 按 `adminReqId` 去重；非 admin `ROLE_DENIED` 入审计。
+- **路由**：`route-goal` 等执行端 `goal_accepted/goal_rejected`（3 秒超时视为
+  入队；拒绝带回策略码并删台账）；只有目标的 executor 能把事件/回执/状态往回发；
+  `route-attach` 在台账丢失时凭 `attached.initiatorId` 一致才重建。
+- **executor 进 core**：直接 import `rda.mjs` 的 `GoalEngine`；`src/core/policy.ts`
+  六步策略 + 路径规范化（realpath、`path.relative`、Windows 大小写、符号链接
+  逃逸）；接单即写 `state/exec`；重启把 `running` 合成 `failed` +
+  `EXECUTOR_RESTARTED`；drain 取消运行中的 goal。
+- **接入与迁移**：`rao join`（bundle 校验/指纹/过期、写身份与配置、execute 提示、
+  注册成功后丢弃一次性 token）；`rao migrate` 按 §18 逐项搬移/丢弃，幂等。
+- **删除**：SSH 传输、provision、`rda_daemon.mjs`、嵌入式 MCP server、配对/撤销
+  旧命令、devices.json/keyring/ssh2；`DeviceRegistry` 成为内存目录。
+- **Windows 引擎修复**：`cmd /d /s /c` 的 `/S` 吃引号 → 整条命令再包一层引号
+  （§11.4）；引擎新增 `env` 选项供工具环境快照使用。
+
+### 实现中抓到的问题
+
+- `rao server` 用 `port ?? this.port ?? ...` 把初值 0 当成端口 0（随机端口），
+  `splitHostPort` 的 `|| 9700` 又把 `:0` 变成 9700；两处都改为把 0 当合法值。
+- commander 父命令与子命令都定义 `--data-dir` 时父命令优先，`rao server init
+  --data-dir` 被静默忽略并写进真实的 `~/.rao/server`；子命令合并 parent.opts()。
+  （调试时确实误写了一次开发机 `~/.rao/server`，已清理；这也是为什么本仓测试
+  环境护栏要覆盖 CLI 子进程。）
+- node/bundles 的异步落盘在授权响应发出时可能还没写完 → 改为同步原子写。
+- 发起端只在 link live 时刷新一次节点目录：先上线看不到后上线。`listDevices`/
+  `dispatch`/恢复重试都会在链路存活时刷新；`listNodes` 超时回 null（不清空目录）。
+- `rao server` 状态页沿用了 v1 的 innerHTML 拼接 → 改 textContent。
+- 端口 0 被 `|| 9700` 吞掉导致 core-cluster 用例并行时抢 9700。
+
+### 验证
+
+- Windows：225 用例全绿；`core-verify`(30) / `cli-verify`(20) / `cluster-verify`(17)
+  全 PASS。Linux（Ubuntu 20.04，Node 20.20.2）：225 用例全绿 + 三个闸门全 PASS。
+- `cluster-verify.mjs` 用真实进程覆盖了：server init（fingerprint+admin bundle）、
+  前台 server、CLI 签发 bundle、两个独立状态目录 join、两个 core 经 rao-link/2
+  上线、目录下发、`rao run` 由对端 core 的 executor 执行、硬杀发起端 core 后
+  重启恢复、`rao server revoke` 立即断链、审计。
+- 未验证：macOS；真实 Linux 设备上的 v2 跨机流程（P3 环境验证时做）。

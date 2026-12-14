@@ -1,48 +1,69 @@
 # TEST-POLICY — rao 测试政策
 
-（P3 borrow：借鉴 ds-harness-remote 的测试规范文档，结合 rao 真机字段教训。）
+（P3 borrow：借鉴 ds-harness-remote 的测试规范文档，结合 rao 真机字段教训。
+v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
 
 ## 分层
 
 | 层 | 位置 | 网络 | 覆盖 |
 |---|---|---|---|
-| L1 单元 | `tests/protocol|ledger|devices` | 无 | schema/账本/注册表纯逻辑 |
-| L2 编排 | `tests/orchestrator` / `tests/mcp` (DAG/reports) | Fake 传输 | 生命周期/粘性终态/预算/槽位/DAG/报告/账本 |
-| L3 运行时进程 | `tests/runtime_rda` / `tests/runtime_daemon` | 仅 127.0.0.1 | rda.mjs CLI wire、daemon TCP、桥、节点拨出、进程树回收 |
-| L4 传输栈 | `tests/transports` / `tests/client-heartbeat` | 仅 127.0.0.1（真实 daemon 子进程） | LineStream/通道/ack 注入/MasterServer/TcpDaemon E2E、发起端链路存活 |
-| L5 安全 | `tests/crypto-noise` / `tests/noise-link` / `tests/pairing` / `tests/relay` / `tests/registry` | 仅 127.0.0.1 | Noise_IK 握手/重放/篡改、配对、撤销名单、盲转发、注册确认与监听卫生 |
-| L6 真机（SSH） | `scripts/device-verify.mjs` | **真实设备** | T1-T6：provision/echo/steer-skip/cancel/claude/报告 |
-| L6 真机（跨机 Registry） | `scripts/registry-verify.mjs` | **真实网卡** | registry + 远程 executor + 本机 initiator；`--idle-ms` 静置后连续两次派发、零 `master link lost` |
+| L1 单元 | `tests/protocol` / `tests/ledger` / `tests/policy` / `tests/core-foundation` / `tests/migrate` | 无 | schema、账本、执行策略与路径规范化、配置/凭据/日志、迁移 |
+| L2 编排 | `tests/orchestrator` / `tests/core-recovery` | Fake 传输 | 生命周期、粘性终态、预算、槽位、DAG、报告、派发即落盘、恢复、清理、drain |
+| L3 引擎与执行端 | `tests/runtime_rda` / `tests/executor` / `tests/shell-invocation` | 无 | rda.mjs 引擎、进程树回收、core 内 executor（策略拒绝、去重、attach、注入、EXECUTOR_RESTARTED）、shell 调用 |
+| L4 传输与链路 | `tests/server-v2` / `tests/core-cluster` / `tests/crypto-noise` / `tests/relay` | 仅 127.0.0.1 | rao-link/2 注册/确认/替换/撤销/bundle 拒绝路径、管理帧与 local-admin、路由与台账重建、双 core 端到端、盲转发 |
+| L5 本地面 | `tests/core-http` / `tests/core-mcp` / `tests/jsonfile-rename` / `tests/esm-guard` | 仅回环 | 本地 API + SSE + Host/Origin 守卫、MCP over HTTP（每会话、双客户端、断开续取）、stdio 桥、原子写重试、静态门禁 |
+| L6 进程闸门 | `scripts/core-verify.mjs` / `scripts/cli-verify.mjs` / `scripts/cluster-verify.mjs` | 仅回环 + 本机多进程 | 真实 core 进程（单实例、鉴权、MCP、桥、drain）；CLI 生命周期、token、自动拉起、版本握手；集群（init/bundle/join/run/重启恢复/revoke/audit） |
+| L6 手工清单 | `docs/DESIGN-V2.md` §20 手工项 | 真实环境 | 三平台安装器与持续在线、独立 server 浏览器全流程、三平台 `rao restart`/`End Task` 恢复 |
 
 规则：
 
-- **L1-L5 不得访问外部网络或真实设备**；一切走 fake 或 127.0.0.1。
-- L6 是发布闸门（见 AGENTS.md §1），针对 `config/devices.json` 的真实设备，
-  不进 CI。
+- **L1–L5 不得访问外部网络或真实设备**；一切走 fake 或 127.0.0.1。
+- L6 进程闸门进三平台 CI（`.github/workflows/ci.yml`），**不需要真实设备**；
+  手工清单在发布前于真实环境执行。
+- **测试不得触发 core 的自动拉起**。需要 core 的用例显式启动、结束时 drain 停止，
+  并在 `afterAll` 断言没有残留进程；自动拉起的 core 会在用例结束后继续运行，占着
+  9730/9731，并占着日志句柄（Windows ENOTEMPTY 的来源）。
 
 ## 必测语义（改动即必须带测试）
 
 1. 终端状态粘性（迟到 RESULT 不覆盖裁决）。
 2. 预算/超时 fail-closed（先裁决后强杀）。
-3. operationId 幂等（同 key 同参=同回执；异参=拒绝；并发=单飞）。
-4. daemon 重连：seq 去重（重放事件不重复计数）。
-5. 并发槽位：全局 + 每设备上限。
+3. operationId 幂等（同 key 同参=同回执；异参=`OPERATION_ID_CONFLICT`；并发=单飞；
+   回执持久化并在 TTL / 上限后过期；重启后同 key 同回执）。
+4. 重启恢复：派发即落盘；`running` 先于发送落盘；`recover()` 只 attach 不重发；
+   恢复预算按时间；`queued` 直接失败；未知 goal（`GoalNotFound`）立即失败；
+   执行端重启后的记录合成 `failed` + `EXECUTOR_RESTARTED`。
+5. 并发槽位：全局 + 每设备上限；内存历史有界（终态 500 条 / 1 小时，磁盘兜底）。
 6. 注入回执语义（delivered/pending/dropped/timeout）。
-7. Noise_IK：prologue/身份绑定 fail-closed、握手重放拒绝、帧计数器、
-   篡改断链。
-8. 配对：一次性、nodeId 绑定、过期、旧密钥失效。
-9. 盲转发：join 后字节原样转发（中继永不解析载荷）。
-10. 注册 ≠ 上线（v1.1.9）：新连接发过一帧合法数据帧才替换该节点的旧链路；
-    重放的握手顶不掉在线节点；已注册未确认的节点显示离线、不可路由。
-11. 管理命令（`pair-create` / `node-revoke` / `node-restore`）只接受回环来源
-    + 管理令牌；注册令牌不是管理凭据。撤销后注册回 `NODE_REVOKED`、在线链路
-    立即断开、重启后仍有效；恢复只能靠重新配对或 `--restore`。
-12. 台账只对归属方可写：事件只从该 goal 的执行端路由回去；goalId 属于唯一的
-    「发起方 → 目标」，否则 `GOAL_CONFLICT`。
-13. 监听卫生：未注册的连接超时关闭而**已注册链路永不空闲超时**；长度上限对
-    「未结束的部分」和「整行与换行符同段到达」两种形态都生效；连接数上限。
-14. 链路存活与进程回收：发起端注册即 ping、无 pong 重拨、安静链路不断；
-    步骤超时 / cancel / abort 回收整棵进程树，goal 进入终态。
+7. Noise_IK：prologue 绑定 nodeId、身份绑定 fail-closed、握手重放拒绝、帧计数器、
+   篡改断链；首次登记例外只凭加密载荷里的 bundle token；v1 节点
+   `LINK_VERSION_UNSUPPORTED` 并入审计。
+8. bundle：格式错误、过期、已用、未知、nodeId 不符各自稳定错误码；token 不以
+   明文出现在注册或存储里；撤销后重连 `NODE_REVOKED`，新 bundle 重新登记。
+9. **确认后替换**：新连接发 `confirm` 才回 `ready` 并替换旧连接；未确认连接 5 秒
+   后销毁；被替换的一侧进入冲突状态 10 分钟不重连。
+10. 盲转发：join 后字节原样转发（中继永不解析载荷）。
+11. 管理帧：非 `admin` 角色 `ROLE_DENIED` 并入审计；`local-admin` 只接受回环 +
+    本机令牌；`bundles.create` 同一 `adminReqId` 只签发一张。
+12. 台账：只对该 goal 的执行端路由回去；goalId 属于唯一「发起方 → 目标」
+    （`GOAL_CONFLICT`）；`route-goal` 等 `goal_accepted/goal_rejected`（3 秒超时
+    视为已入队）；台账丢失后 `route-attach` 凭 `attached.initiatorId` 重建，
+    不符者拒绝。
+13. 执行策略六步：initiator、agent/claudeAutoApprove、ensureWorkspace、workspace
+    存在且在白名单、ensureWorkspace.path、步骤路径字段；`/work-evil` 前缀、符号
+    链接逃逸、`..`、`~`、Windows 大小写（win32 用例）、macOS `/private` 各有用例。
+14. 监听卫生：未注册连接 10 秒超时、未确认 5 秒超时，**已注册链路永不空闲超时**；
+    行长度上限对「未结束的部分」和「整行与换行符同段到达」都生效；连接数上限；
+    server 心跳（30 秒 ping / 90 秒无 pong 判离线）。
+15. 本地面：无 token / 错 token（MCP token 调本地 API）/ 非回环 Host / 非法 Origin
+    均被拒；SSE 序号与 `afterSeq` 续传；`CORE_DRAINING` 拒绝新单。
+16. MCP：两个客户端并发，一方断开后另一方仍能取结果；`remote_collect` 在 25 秒
+    内返回 `pending`；stdio 桥读泵死亡 `exit(3)`；版本偏斜读告警、写拒绝。
+17. 链路存活与进程回收：注册即 ping、无 pong 重拨、安静链路不断；超时 / cancel /
+    abort 回收整棵进程树；发送计数到上限前主动重连。
+18. 迁移：v1.1.x 状态目录 → v2 结构（node-key、registry-noise、nodes-noise、
+    master-token/nodes/daemon 丢弃、goals 只搬终态、runs 导入），重复运行结果不变；
+    `--devices` 只列出并提示删除，不修改文件。
 
 ## 环境卫生（Windows 教训）
 
@@ -50,26 +71,27 @@
   护栏：`tests/setup/sandbox-home.ts`（vitest `setupFiles`）为每个测试文件
   设独立临时 HOME 并清掉继承的 `RAO_STATE_DIR`；文件结束时沙箱里出现
   `.rao` 即判失败——漏设 `RAO_STATE_DIR` 的用例在 CI 直接暴露，不会写进
-  开发机真实 `~/.rao`，也不会因读到本机配对状态而误报。
-- `rm(recursive)` 统一带 `maxRetries/retryDelay`（异步落盘竞态 ENOTEMPTY）。
-- 跨平台命令用 `node -e "..."` 而非 shell 特有语法；`echo` 语义差异用
-  `stdoutContains` 精确断言。
+  开发机真实 `~/.rao`，也不会因读到本机状态而误报。
+- `rm(recursive)` 统一带 `maxRetries/retryDelay`（异步落盘竞态 ENOTEMPTY）；
+  `rename` 覆盖已有文件用 `writeFileAtomic` / `writeFileAtomicSync` 的重试。
+- 跨平台命令用 `node -e "..."` 而非 shell 特有语法（cmd.exe 没有 `sleep`）；
+  `echo` 语义差异用 `stdoutContains` 精确断言。Windows 上步骤命令以引号开头
+  已有引擎修复与用例（`tests/shell-invocation.test.ts`）。
 - 子进程 stdin 注入的定时器必须在 close 时清理，避免 unhandled error。
-- readline 包装 socket 时必须挂 `rl.on("error")`（readline 会把底层错误
-  再发射到接口上，无监听 = uncaught）。
-- 要让对方读到的最后一帧不能 `write()` 后立刻 `destroy()`：关闭时若还有未读
-  入站数据，内核发 RST 并丢弃发送缓冲。用 `end()`（先 `pause()` 止住剩余输入）
-  加兜底定时 `destroy()`。
-- Windows 上步骤命令不得以引号开头（`cmd /d /s /c` 的 `/S` 会吃掉首尾引号，
-  `"C:\Program Files\..."` 被截成 `C:\Program`）：用 PATH 上的 `node`，路径写在
-  引号里但不出现在行首。
-- 时序敏感的用例（连接数上限、握手前超时、心跳、进程树）用「轮询到条件」
-  而不是固定 `sleep` 后断言，并在断言消息里写明等的是什么。
+- readline 包装 socket 时必须挂 `rl.on("error")`。
+- 要让对方读到的最后一帧不能 `write()` 后立刻 `destroy()`：用 `end()`（先
+  `pause()`）加兜底定时 `destroy()`。
+- 时序敏感的用例用「轮询到条件」而不是固定 `sleep` 后断言，并在断言消息里
+  写明等的是什么。
+- 平台专属用例（win32 大小写、POSIX 进程组）在对方平台显式跳过并注明原因；
+  CI 在三个平台上各跑一遍全量用例。
 
 ## 当前基线
 
-- 单元/集成：**209 个用例**（`npx vitest run` 全绿；v1.1.9 在 177 的基础上新增
-  32 个）。Windows 与 Linux（Ubuntu 20.04）上都跑过全量。
-- 真机：T1-T6（`node scripts/device-verify.mjs --device <id>`，目标设备验证通过）。
-  v1.1.9 的两项 L6 都在 Linux 设备上跑过并通过（T5 因设备没有 `claude` 跳过）。
-  **macOS 上没有跑过任何用例**，也没有 macOS 真机。
+- 单元/集成：**225 个用例**（`npx vitest run` 全绿；P2 之后在 Windows 上），
+  Windows 与 Linux（Ubuntu 20.04）都跑过全量；macOS 由 CI 矩阵覆盖（尚未在
+  GitHub 上运行过）。
+- 进程闸门（不需要真机）：`core-verify.mjs`、`cli-verify.mjs`、
+  `cluster-verify.mjs` 在 Windows 上通过（Linux 见 P2 记录）。
+- 真机记录：v1.1.9 的 L6（SSH）在 Linux 设备 `diablo-100` 上通过；v2.0.0 的
+  SSH 传输已移除，新链路在真实 Linux 设备上的验证见 DESIGN-V2 §19.4。

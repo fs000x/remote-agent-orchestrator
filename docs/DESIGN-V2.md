@@ -1443,11 +1443,12 @@ T1–T4、T6 通过（T5 需要 `claude`，设备上没有）；`registry-verify
 P1 在分支 `feature/v2.0.0` 上分六个提交：P1-a 基础件（`f63b0fd`）、P1-b 派发
 即落盘与恢复（`58dfc49`）、测试平台化修正（`be5a461`）、P1-c core 进程
 （`ab7e607`）、P1-d MCP over HTTP 与 stdio 桥（`e4542c2`）、P1-e CLI
-（`90974b1`）、P1-f CI 矩阵与文档。Windows 上 311 个用例；Linux（Ubuntu
-20.04，Node 20.20.2）在 P1-c 快照上 290 个用例（P1-d/e 之后在 Linux 上复跑
-见提交说明）；类型检查与构建通过。闸门：`core-verify.mjs`（真实 core 进程，
+（`90974b1`）、P1-f CI 矩阵与文档。Windows 上 311 个用例；Linux（Ubuntu 20.04，Node 20.20.2）在 P1-f 最终快照上
+同样 311 个用例全绿，`core-verify.mjs`（含 `[::1]:9730`）与 `cli-verify.mjs`
+均 PASS；类型检查与构建通过。闸门：`core-verify.mjs`（真实 core 进程，
 30 项）、`cli-verify.mjs`（CLI 生命周期与版本握手，20 项）、
-`recovery-verify.mjs` 与 `run-verify.mjs` 在真机 `diablo-100` 上通过。
+`recovery-verify.mjs` 与 `run-verify.mjs` 在真机 `diablo-100` 上通过（这两个
+脚本依赖 P1 的 SSH 传输，P2 随 SSH 移除，真机验证改由 §19.4 的链路流程承担）。
 **macOS 没有在本机跑过**：CI 矩阵（`.github/workflows/ci.yml`，三平台 + 两个
 进程闸门）已写好，尚未在 GitHub 上运行。
 
@@ -1492,6 +1493,53 @@ P1 在分支 `feature/v2.0.0` 上分六个提交：P1-a 基础件（`f63b0fd`）
 仍然欠着的：macOS 一切（等 CI 首次运行与真机）；执行端策略与 `rao-link/2`、
 bundle、`rao migrate`（P2）；Web UI、安装器、`rao doctor` 平台检查与
 `engines >=20.19.0`（P3）。AGENTS.md 按计划没动（P2 随命名与传输修订）。
+
+### 19.4 P2 实施记录（2026-12-14）
+
+P2 在分支 `feature/v2.0.0` 上：代码提交（rao-link/2、server、bundle、管理帧与
+机上 CLI、core 内 executor 与执行策略、`rao join`/`rao migrate`、删除 SSH 与
+配对）+ 本规范与文档提交（AGENTS.md §17.1、TEST-POLICY §17.2、CI 增加
+`cluster-verify.mjs`）。Windows 上 **225 个用例**全绿（P1 的 311 个里随 SSH /
+daemon / pairing 一起删除的旧用例由新用例取代）；Linux（Ubuntu 20.04，Node
+20.20.2）在最终快照上同样 **225 个用例**全绿。进程闸门：`core-verify.mjs`
+（30 项）、`cli-verify.mjs`（20 项）、`cluster-verify.mjs`（17 项，真实进程：
+server init → bundle → join → 两个 core → `rao run` → 硬杀发起端 core 后恢复 →
+revoke → audit）在 Windows 与 Linux 上都全部通过。**macOS 仍未在本机跑过**；
+CI 矩阵已包含三个进程闸门，尚未在 GitHub 上运行。
+
+| 项 | 结果 | 与计划的出入 |
+|---|---|---|
+| 链路 v2（§6） | 注册首行 `{cmd:"register", link:2, nodeId, sec:"noise-ik-v2", e, s, pl}`，token/roles/caps/version 全在加密载荷 `pl`；prologue `rao-node-link|v2|<nodeId>`；已登记节点公钥必须一致（`IDENTITY_MISMATCH`）；首次登记/撤销后重新登记凭 bundle token；确认：`confirm` 帧（首个加密帧）→ `ready` → 才替换旧连接，5 秒未确认销毁；被替换的一侧进入 `conflict` 状态 10 分钟不重连，`revoked` 永久停止；重放 ephemeral 直接拒绝；v1 节点回 `LINK_VERSION_UNSUPPORTED` 并入审计；ping 15 s / 45 s pong 重拨，退避 0.5→30 s 带抖动，帧计数到 2^31 前重拨；server 每 30 s ping，90 s 无 pong 判离线 | server 的 `registered` 仍是明文 ik2 回复 `{type:"registered", e, pl}`，`pl` 加密 `{nodeId, roles, serverVersion, session}`；node 的 `version` 放在加密载荷里（注册明文只有握手字段）；ephemeral 重放用 10 分钟 / 5 万条窗口 |
+| bundle（§7） | `rao-join://<base64url(JSON)>`（v2/srv/pub/fp/tok/nid/roles/exp）；`fp = rao-fp:xxxx-…` 由 pub 的 sha256 前 8 字节推出，解析时校验一致；server 只存 token 的 sha256；单次使用、24 小时 TTL、绑定 nodeId；错误码 `JOIN_BUNDLE_INVALID` / `JOIN_TOKEN_EXPIRED` / `JOIN_TOKEN_USED` / `IDENTITY_MISMATCH` / `NODE_REVOKED`；撤销后用新 bundle 重新登记同一 nodeId 会清 `revoked` 并接受新公钥 | 已用 bundle 保留 `usedAt`（不删记录）以区分「已使用」与「未知」；`bundles.json` 不存明文；`server.json` 增加可选 `link.publicAddress`（bundle 的 `srv`） |
+| 管理帧与机上 CLI（§6.5 §14.2） | `admin` 角色节点走链路、`local-admin` 走回环 + `local-admin.token`，同一套 op：`overview`、`nodes.list`、`nodes.revoke`、`bundles.create/list/revoke`、`goals.list`、`audit.tail`；角色不符 `ROLE_DENIED` 并入审计；`bundles.create` 按 `adminReqId` 10 分钟去重；`rao server init/status/nodes/bundle/revoke/admin-reset/audit`、`rao server` 前台、`rao-server` 入口、`rao registry` 别名 | `rao server status/nodes/audit` 输出 JSON；`bundle` 把 bundle 文本写 stdout、说明写 stderr；审计为 JSON Lines 10 MB×5；`init` 可在没有 admin 节点时签发 admin bundle（`--admin-node` 缺省取主机名） |
+| 路由与台账（§6.4） | `route-goal` 仅 `initiate`；信封补 `initiatorId`/`provenance`/`hopBudget`；最多等 3 秒执行端 `goal_accepted/goal_rejected`（拒绝带回执行策略的稳定码并删除台账）；同 goalId 异发起方/目标 `GOAL_CONFLICT`；事件只从该 goal 的执行端路由回发起方（其余审计 `route_denied`）；`route-steer/cancel` 只能由发起方，转成执行端 `inject`；`route-status` 依赖台账；`route-attach` 在台账缺失时挂起 ack 直到 `attached.initiatorId` 与发起方一致才重建台账，不一致回 `GOAL_CONFLICT` 且不建台账 | 执行端对同一 goalId 的去重：运行中回 `goal_accepted`、已结束回 `goal_accepted` + 重放事件与 `goal_status`；`route-status` 在台账丢失时直接拒绝（不猜目标） |
+| executor 进 core（§11 §15.2） | core 直接 `import` `rda.mjs` 的 `GoalEngine`；六步执行策略在 `src/core/policy.ts`：initiator、agent/`claudeAutoApprove`、ensureWorkspace、workspace 默认/存在/白名单、ensureWorkspace.path、步骤路径字段（cwd/artifacts/paths/wait_file.path/success.fileExists）；路径规范化：`~`、resolve、最近存在祖先 realpath、`path.relative` 包含判断、Windows 小写与分隔符、符号链接逃逸被拒；规范化后的绝对路径写回交给引擎的拷贝；接单即写 `state/exec/<goalId>.json`；重启扫描 `running` 合成 `failed` 结果（`EXECUTOR_RESTARTED`）供 attach 取到；`inject` 收据、`status` 快照、`attach` 重放（带 seq）、`cancelAll` drain | 执行策略拒绝统一为 `goal_rejected`；`executor.workspace.allow` 为空时启动告警并对所有 goal 回 `WORKSPACE_DENIED`；`~` 先展开再按白名单判定（白名单项也可含 `~`）；`env` 快照与 `executor.env` 覆盖传给引擎的 shell 步骤与 `claude` 子进程（rda.mjs 新增 `env` 选项） |
+| 接入与迁移（§7.5 §18） | `rao join <bundle> [--yes]` 校验格式/指纹/过期，写 `core/credentials.json`（nodeId/priv/pub/serverPub/roles/一次性 enrollToken）与 `core/config.json`（node.name/roles、server.url）；含 `execute` 时打印白名单/开关提示；同一 nodeId 重接入保留密钥；core 在注册成功后丢弃 `enrollToken`。`rao migrate [--runs <dir>] [--devices <file>]`：node-key→credentials（masterPub→serverPub、丢 enrollmentToken）、registry-noise→server/server-key.json、nodes-noise→server/nodes.json（revoked/createdAt）、master-token/nodes/daemon 文件丢弃、`~/.rao/goals` 只搬终态、`--runs` 导入终态 goal、`devices.json` 只列出并提示删除；幂等 | `migrate` 不覆盖已存在的 v2 身份/密钥，旧 node-key 留在原处并在 notes 里说明；`--runs` 导入的记录 `origin: null` |
+| 移除清单（§16） | 删除 `src/transports/*`、`src/provision.ts`、`src/runtime/rda_daemon.mjs`、`src/mcp/server.ts`、`src/registry/client.ts`；`devices.json` 读写 / keyring / `passwordOf` / 配对码 / `rao pair` / `rao revoke` / `rao devices` 全部移除；`DeviceRegistry` 改为纯内存的节点目录（链路刷新）；package.json 移除 `ssh2`、`keyring`、`@types/ssh2` | `registry-web` 等 v1 专属用例随旧 server 删除；`rao doctor` 暂时只打印 Agent + core/链路状态（平台检查在 P3）；`rao setup` 仍写 stdio 桥入口 |
+| Windows 引擎修复（§11.4） | `shellInvocation` 在 Windows 上给整条命令再包一层引号（`cmd /d /s /c "…"`），以引号开头的可执行路径不再被 `/S` 截断；`tests/shell-invocation.test.ts` 在 Windows/Linux 上验证引号开头、管道/`&&`、退出码与环境变量 | 引擎同时新增 `runShell(..., env)` 与 `GoalEngine(goal, {env})` |
+
+实施中发现并修掉的（P2 新增）：
+
+- **`rao server` 绑定随机端口**：`start()` 里 `portOverride ?? this.port ?? parsePort(bind)`
+  的 `this.port` 初值是 0，`0` 让 `listen` 变成任意端口；`splitHostPort` 又把配置
+  里的 `:0` 用 `|| 9700` 变成 9700（测试并行抢占 9700）。两处都改为把 0 当作
+  合法的「任意端口」。
+- **commander 选项遮蔽**：父命令 `rao server` 与子命令都定义了 `--data-dir`，
+  父命令的副本优先，`rao server init --data-dir X` 被静默忽略并写进默认
+  `~/.rao/server`。子命令合并 `command.parent.opts()`。
+- **`persist` 异步落盘丢写**：node/bundles 文件由 fire-and-forget 写入，授权响应
+  发出时文件可能还没落盘；改为同步原子写（`writeFileAtomicSync`）。
+- **node 目录刷新**：发起端只在 link `live` 时刷新一次目录，先上线的节点看不到
+  后上线的节点。`listDevices`/`dispatch`/恢复重试都会在链路存活时刷新；`listNodes`
+  超时回 `null` 而不是空目录（避免把超时当「没有节点」清空目录）。
+- **`rao server` 状态页的 XSS**：沿用 v1 的内联 HTML 拼接节点字段，改为
+  `textContent` 构建表格。
+- 测试环境：undici 的 keep-alive 连接池在端口复用时可能复用上一个 server 的
+  死连接，核心 HTTP 测试的 `call()` 在 fetch 失败时重试一次。
+
+仍然欠着的：macOS 上的所有验证（等 CI 首次运行与真机）；P3 的 Web UI、三平台
+安装器、`rao doctor` 平台检查、`engines >=20.19.0`、部署文档其余章节；真实
+Linux 设备上的 v2 集群验证见 §19.4 之后的真机记录（见提交说明）。
 
 ---
 

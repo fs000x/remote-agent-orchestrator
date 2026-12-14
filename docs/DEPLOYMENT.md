@@ -1,53 +1,80 @@
-# rao 部署手册：从零到真机跑通（Node.js 版）
+# rao 部署手册（v2.0.0）
 
-> **v1.0.0 起本仓库为 Node.js/TypeScript 重写版**。控制机安装从 pipx 改为
-> npm；**远程设备运行时改为 `rda.mjs`/`protocol.mjs`/`rda_daemon.mjs`/
-> `noise.mjs`（Node >= 18，零依赖，provision 自动上传）**——设备不再需要
-> Python。Python 版归档于 `legacy/python-v0.11.1`。
-> 仓库不变量见 [../AGENTS.md](../AGENTS.md)，测试政策见
-> [TEST-POLICY.md](TEST-POLICY.md)。
+> **v2.0.0 是硬切换**：没有密码，没有 SSH 传输，没有 `config/devices.json`
+> 与 `rda_daemon.mjs`。每台机器装一个 `rao` 包（Node ≥ 20.19），用一张
+> `rao-join://` bundle 接入 `rao server`。完整设计见
+> [DESIGN-V2.md](DESIGN-V2.md)；仓库不变量见 [../AGENTS.md](../AGENTS.md)，
+> 测试政策见 [TEST-POLICY.md](TEST-POLICY.md)。
+>
+> 下文「v2 快速上手」是现行部署方式。**§0–§10 是 v1（SSH / daemon / 配对）
+> 的归档文本**，其中的 SSH 设备、配对码、`config/devices.json` 在 v2 已移除；
+> 三平台安装器等 P3 会重写其余章节。
 
-## v2 P1 开发态：`rao core`
+## v2 快速上手
 
-> 这一节记录的是 v2 的 P1 阶段：每台机器一个 `rao core` 进程，持有一份
-> 节点身份与链路，对外只开两个回环端口。P1 仍是过渡态——执行端仍走 v1
-> 的 SSH 传输、`config/devices.json` 通过 `legacy.devicesJson` 读入、链路
-> 仍用 v1 的线格式；这些都会在 P2 换成 `rao-link/2` 与 core 内的执行端。
-> 完整设计见 [DESIGN-V2.md](DESIGN-V2.md)。
+### 服务端（独立部署的 `rao server`）
 
 ```bash
-rao start                  # 后台启动 core（或前台 `rao core`）
-rao status                 # 版本、pid、端口、节点、链路、内存中的 goal
-rao stop                   # drain：等进行中的 goal 结束（默认 60 s），超时则取消并回收
-rao restart                # drain 旧进程，再用当前 CLI 的版本启动
-rao mcp                    # stdio 桥：把 MCP 宿主的 stdio 转发到 127.0.0.1:9731/mcp
-rao run --device <id> 'cmd'  # 经 core 派发并等到终态
-rao token rotate [--mcp]   # 轮换本地 API token / MCP token
-rao env refresh            # 把当前 shell 的 PATH（Windows 含 PATHEXT）写进 core/env.json
+rao server init --admin-node admin-laptop --public-host rao.example.com:9700
+#   -> 生成 server-key.json（身份根，必须备份）、local-admin.token、首张 admin bundle（只显示一次）
+rao server                      # 前台；对外只监听 9700（配置见 <data-dir>/server.json）
+rao server status | nodes       # 经回环 local-admin 连接；输出 JSON
+rao server bundle --node macbook-executor --roles execute   # 签发 bundle（只显示一次）
+rao server revoke <nodeId>      # 立即断链 + 拒绝再注册
+rao server admin-reset <nodeId> # 吊销并重新签发 admin bundle
+rao server audit --n 50         # 审计（JSON Lines，10 MB × 5）
 ```
 
-- 端口：`127.0.0.1:9730`（本地 API + 本地 UI）与 `127.0.0.1:9731`（MCP over
-  HTTP），固定不漂移；实际端口写在 `core/runtime.json`。`rao start` 在本机
-  已有 core 时直接打印其端口并退出 0。
-- 状态目录：`~/.rao/`（Windows `%USERPROFILE%\.rao`；测试用 `RAO_STATE_DIR`）
-  —— `core/config.json`、`core/credentials.json`（本地 API token 与 MCP
-  token，0600）、`core/env.json`、`core/runtime.json`、`core.log`、
-  `state/goals|dags|reports/`、`state/ledger.json`。
-- MCP 宿主可以直连 `http://127.0.0.1:9731/mcp`（`Authorization: Bearer
-  <mcp token>`），也可以继续用 `rao mcp` 的 stdio 桥；两者都只是 core 的
-  窗口，宿主断开或重启不影响 goal。`remote_collect` 默认等 25 秒，没完成的
-  goal 以 `pending` 返回。
-- P1 过渡配置：`core/config.json` 的 `legacy.devicesJson` 指向原有的
-  `config/devices.json`（SSH 设备与 `transportMode` / `rdaDir` /
-  `settings.registry` 继续生效）。`server.url` 为空时用
-  `legacy.devicesJson` 里的 `settings.registry`。
-- 验证闸门（不需要真机）：`node scripts/core-verify.mjs`（真实 core 进程：
-  单实例、鉴权、Host/Origin、MCP、stdio 桥、drain）、`node scripts/cli-verify.mjs`
-  （start/status/token/env/restart/stop、自动拉起、版本握手）、
-  `node scripts/recovery-verify.mjs --device <id>`（硬杀 core 后恢复进行中
-  的 goal）、`node scripts/run-verify.mjs --device <id>`（`rao run` 经 core）。
+状态目录默认 `~/.rao/server/`（`--data-dir` 可改；系统级安装由服务定义里的
+`--config` 指向 `/etc/rao/server.json`，数据在 `/var/lib/rao`）：
 
-## 0. 概念与拓扑
+```
+server-key.json       X25519 静态密钥（身份根）
+nodes.json            nodeId → roles / pub / createdAt / lastSeen / revoked / remoteVersion
+bundles.json          bundleId → nodeId / roles / tokenHash(sha256) / exp / usedAt —— 不存明文 token
+local-admin.token     本机管理 CLI 凭据（只接受回环连接）
+audit.log             JSON Lines，10 MB 轮转 × 5
+server.json           link.bind（默认 0.0.0.0:9700）/ publicAddress / status / bundle.ttlSec
+```
+
+### 节点（每台机器一个 `rao core`）
+
+```bash
+rao join 'rao-join://…'         # 写入 nodeId / 角色 / 节点私钥 / server pin 与地址；token 单次使用
+rao start                       # 后台启动 core（或前台 rao core）；也可 rao restart
+rao status                      # 版本、端口、节点、链路（live/conflict/revoked）、goal
+rao env refresh                 # 把当前 shell 的 PATH（Windows + PATHEXT）写进 core/env.json
+rao run --device <nodeId> 'cmd' # 经 core 派发并等到终态
+rao restart                     # drain（等进行中的 goal 结束，默认 60 s，超时取消）后以当前版本重启
+rao stop                        # drain 并停止
+rao mcp                         # MCP stdio 桥：转发到 127.0.0.1:9731/mcp（不自动拉起已由 service 托管的 core）
+rao token rotate [--mcp]        # 轮换本地 API token / MCP token（运行中的 core 立即生效）
+rao migrate [--runs <dir>]      # v1.1.x 状态迁移（幂等）：身份、server 密钥、节点登记、终态记录
+```
+
+- 角色位（只能由管理员经 bundle 授予）：`execute`（core 内 executor 执行 goal，
+  受六步执行策略约束：initiator 白名单、backend、ensureWorkspace、workspace 白名单
+  与存在性、ensureWorkspace.path、步骤路径字段）、`initiate`（派发 goal、接收
+  事件）、`admin`（经链路发管理帧）。
+- 带 `execute` 角色的机器：接入后编辑 `~/.rao/core/config.json` 的
+  `executor.workspace.allow` / `default` / `initiators` / `agents` 等；白名单为空
+  时所有 goal 都被拒绝（`WORKSPACE_DENIED`）。**白名单不是沙箱**，它只防派错
+  目录与误派机器。
+- 本地面（只绑回环）：`127.0.0.1:9730` 本地 API + 本地 UI，`127.0.0.1:9731`
+  MCP over HTTP（`Authorization: Bearer <mcp token>`；`core/credentials.json`
+  里两个 token 是两个值）。端口固定不漂移，实际端口写在 `core/runtime.json`。
+- 链路：`rao-link/2`（Noise_IK v2，prologue 绑定 nodeId；token 只在加密载荷里；
+  新连接 `confirm` 帧后才 `ready` 并替换旧连接；被替换的一侧 10 分钟不重连；
+  注册后 15 秒 ping / 45 秒无 pong 重拨；发送计数到 2^31 前主动重连）。
+- 重启恢复：派发即落盘（`state/goals/<id>.json`）；core 重启后对进行中的 goal
+  只做 attach，绝不重发；执行端重启后其 `state/exec/<id>.json` 里 running 的记录
+  合成 `failed` + `EXECUTOR_RESTARTED`，由 attach 取到。
+- 验证闸门（不需要真机；进三平台 CI 的只有前两个与本机闸门）：
+  `node scripts/core-verify.mjs`、`node scripts/cli-verify.mjs`、
+  `node scripts/cluster-verify.mjs`（真实进程：init → bundle → join → 两 core →
+  run → 硬杀恢复 → revoke → audit）。
+
+## 0. 概念与拓扑（v1 归档）
 
 ```
 控制机（ZCode / Claude Code 所在）
