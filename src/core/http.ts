@@ -22,6 +22,7 @@
  *   GET  /api/logs?tail=N                 redacted
  *   POST /api/env/refresh                 take the caller's PATH
  *   POST /api/admin/drain                 stop: drain, then exit
+ *   POST /api/admin/token/rotate          {"which":"api"|"mcp"}
  *
  * Envelope: {"ok":true,"data":…} or {"ok":false,"error":{code,message,
  * retryable,details}}. Errors carry the stable codes of protocol.ts.
@@ -151,6 +152,14 @@ export class LocalApi {
       this.opts.service.beginDrain();
       this.ok(res, { draining: true });
       setImmediate(() => this.opts.onDrain?.());
+    });
+    this.route("POST", /^\/api\/admin\/token\/rotate$/, async (req, res) => {
+      const body = asRecord(await readJsonBody(req, LIMITS.httpBodyMax));
+      const which = body.which;
+      if (which !== "api" && which !== "mcp") {
+        throw new RaoError(ErrorCode.InvalidMessage, 'which must be "api" or "mcp"');
+      }
+      this.ok(res, await s.rotateToken(which));
     });
   }
 

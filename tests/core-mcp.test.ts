@@ -338,6 +338,18 @@ describe("MCP over HTTP: guards and sessions", () => {
     expect(r.status).toBe(413);
     expect((await connectClient()).sessionId).toBeTruthy();
   });
+
+  it("rotating the MCP token cuts off the old value at once", async () => {
+    await service.rotateToken("mcp");
+    expect((await rawPost({}, "{}")).status).toBe(401); // rawPost still sends the old token
+    const fresh = service.creds.mcpToken;
+    const res = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${fresh}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: "{}",
+    });
+    expect(res.status).toBe(400); // authorized, just no session: the new value works
+  });
 });
 
 /** drive the stdio bridge in-process with pipes instead of the process stdio */

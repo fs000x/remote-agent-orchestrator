@@ -402,6 +402,28 @@ describe("config, environment, logs, devices", () => {
     expect(readFileSync(join(root, "core", "env.json"), "utf8")).not.toContain("AWS");
   });
 
+  it("POST /api/admin/token/rotate replaces the accepted token at once and persists it", async () => {
+    const old = service.creds.apiToken;
+    const oldMcp = service.creds.mcpToken;
+    const r = await call("/api/admin/token/rotate", { method: "POST", body: { which: "api" } });
+    expect(r.json.data).toEqual({ which: "api", rotated: true });
+    expect(service.creds.apiToken).not.toBe(old);
+    // the token this test's helper still sends is now refused
+    expect((await call("/api/node")).json.error.code).toBe("LOCAL_TOKEN_INVALID");
+    const fresh = service.creds.apiToken;
+    const ok = await fetch(`http://127.0.0.1:${port}/api/node`, { headers: { authorization: `Bearer ${fresh}` } });
+    expect(ok.status).toBe(200);
+    expect(JSON.parse(readFileSync(join(root, "core", "credentials.json"), "utf8")).apiToken).toBe(fresh);
+    // the MCP token is a different value and did not move
+    expect(service.creds.mcpToken).toBe(oldMcp);
+    const bad = await fetch(`http://127.0.0.1:${port}/api/admin/token/rotate`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${fresh}`, "content-type": "application/json" },
+      body: JSON.stringify({ which: "bogus" }),
+    });
+    expect(bad.status).toBe(400);
+  });
+
   it("logs are redacted; devices never carry their credential", async () => {
     service.log.info("token in flight", { authorization: `Bearer ${service.creds.mcpToken}` });
     await service.log.flush();

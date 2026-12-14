@@ -3,6 +3,8 @@
  * rao CLI: setup / devices / doctor / uninstall / run / pair / registry / mcp.
  */
 import { connect } from "node:net";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import {
   existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync,
@@ -11,15 +13,18 @@ import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { DeviceRegistry } from "./devices.js";
-import { Orchestrator } from "./orchestrator.js";
-import { SshTransport } from "./transports/ssh.js";
 import {
   detectAgents, injectAgent, uninstallAgent, SUPPORTED_AGENTS,
 } from "./agents.js";
 import { remoteHashes } from "./provision.js";
 import { runCore } from "./core/main.js";
-import { findCore } from "./core/client.js";
-import { loadCredentials } from "./core/credentials.js";
+import {
+  ensureCore, findCore, handshake, localApiUrl, stopCore, waitCore, type CoreInfo,
+} from "./core/client.js";
+import { loadConfig } from "./core/config.js";
+import { loadCredentials, rotateCredential } from "./core/credentials.js";
+import { saveEnvSnapshot } from "./core/env.js";
+import { statePaths } from "./core/paths.js";
 import { runStdioBridge } from "./mcp/bridge.js";
 import {
   RegistryServer, isLoopbackAddress, registryAdminTokenPath, registryTokenPath,
@@ -27,9 +32,38 @@ import {
 import { RAO_VERSION } from "./version.js";
 import { Command } from "commander";
 
-function runsDir(): string {
-  const reg = new DeviceRegistry();
-  return reg.settings.runsDir ?? "runs";
+function selfCliEntry(): string {
+  const self = fileURLToPath(import.meta.url);
+  try { return realpathSync(self); } catch { return self; }
+}
+
+/** the CLI's view of the core: the current CLI version against the core's */
+function versionGate(core: CoreInfo, write: boolean): boolean {
+  const h = handshake(core.version);
+  if (h.ok) return true;
+  if (write) {
+    process.stderr.write(`[rao] ${h.reason}; ${h.advice}\n`);
+    return false;
+  }
+  process.stderr.write(`[rao] warning: ${h.reason}; ${h.advice}\n`);
+  return true;
+}
+
+function apiFetch(
+  core: CoreInfo,
+  path: string,
+  opts: { method?: string; body?: unknown; headers?: Record<string, string> } = {},
+): Promise<Response> {
+  return fetch(`${localApiUrl(core)}${path}`, {
+    method: opts.method ?? "GET",
+    headers: {
+      authorization: `Bearer ${loadCredentials().apiToken}`,
+      "content-type": "application/json",
+      ...(opts.headers ?? {}),
+    },
+    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+    signal: AbortSignal.timeout(30_000),
+  });
 }
 
 function defaultRdaDir(): string {
@@ -205,22 +239,187 @@ async function cmdDoctor(): Promise<number> {
 }
 
 /* ------------------------------------------------------------------ *
- * run (one-shot remote execution without MCP)
+ * core lifecycle: start / stop / restart / status (DESIGN-V2 §13, §15.4)
+ * ------------------------------------------------------------------ */
+async function cmdStart(): Promise<number> {
+  const existing = await findCore();
+  if (existing) {
+    process.stdout.write(
+      `rao core is already running (pid ${existing.pid ?? "?"}) on 127.0.0.1:${existing.local}\n`);
+    return 0;
+  }
+  let cfg;
+  try {
+    cfg = await loadConfig();
+  } catch (err) {
+    process.stderr.write(`[rao] ${String((err as Error)?.message ?? err)}\n`);
+    return 1;
+  }
+  if (cfg.core.managedBy === "service") {
+    process.stderr.write(
+      "[rao] rao core is managed by the system service on this machine (core.managedBy=service); " +
+      "start it through the service manager\n");
+    return 1;
+  }
+  const child = spawn(process.execPath, [selfCliEntry(), "core", "--quiet"], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    env: { ...process.env },
+  });
+  child.on("error", () => { /* waitCore reports the failure */ });
+  child.unref();
+  const core = await waitCore(15_000);
+  if (!core) {
+    process.stderr.write(`[rao] rao core did not come up within 15 s; see ${statePaths().log}\n`);
+    return 1;
+  }
+  process.stdout.write(
+    `rao core ${core.version} started (pid ${core.pid ?? "?"})\n` +
+    `  local API  http://127.0.0.1:${core.local}\n` +
+    `  MCP        http://127.0.0.1:${core.mcp}/mcp\n`);
+  return 0;
+}
+
+async function cmdStop(): Promise<number> {
+  const core = await findCore();
+  if (!core) {
+    process.stdout.write("rao core is not running\n");
+    return 0;
+  }
+  let drainSec = 60;
+  try { drainSec = (await loadConfig()).core.drainTimeoutSec; } catch { /* default */ }
+  process.stdout.write(
+    `stopping rao core (pid ${core.pid ?? "?"}): running goals get up to ${drainSec} s to finish\n`);
+  const r = await stopCore(core);
+  if (!r.ok) {
+    process.stderr.write(`[rao] ${r.error}\n`);
+    return 1;
+  }
+  process.stdout.write("rao core stopped\n");
+  return 0;
+}
+
+async function cmdRestart(): Promise<number> {
+  // restart is how a version mismatch is fixed, so it is never refused
+  const core = await findCore();
+  if (core) {
+    const r = await stopCore(core);
+    if (!r.ok) {
+      process.stderr.write(`[rao] ${r.error}\n`);
+      return 1;
+    }
+  }
+  return cmdStart();
+}
+
+async function cmdStatus(): Promise<number> {
+  const core = await findCore();
+  if (!core) {
+    process.stdout.write("rao core is not running\n");
+    return 1;
+  }
+  versionGate(core, false); // read: warns only
+  let node: Record<string, unknown> | null = null;
+  let goals: Array<Record<string, unknown>> = [];
+  try {
+    const [n, g] = await Promise.all([
+      apiFetch(core, "/api/node").then((r) => r.json() as Promise<{ data?: Record<string, unknown> }>),
+      apiFetch(core, "/api/goals").then((r) => r.json() as Promise<{ data?: { goals?: Array<Record<string, unknown>> } }>),
+    ]);
+    node = n.data ?? null;
+    goals = g.data?.goals ?? [];
+  } catch { /* print what is known */ }
+  const server = (node?.server ?? {}) as { url?: string | null; link?: { state?: string } | null };
+  const active = goals.filter((g) => !["done", "failed", "timeout", "cancelled"].includes(String(g.state))).length;
+  process.stdout.write(
+    `rao core ${core.version} running (pid ${core.pid ?? "?"})${core.draining ? " [draining]" : ""}\n` +
+    `  local API  http://127.0.0.1:${core.local}\n` +
+    `  MCP        http://127.0.0.1:${core.mcp}/mcp\n` +
+    `  node       ${String(node?.nodeId ?? "?")} roles=[${((node?.roles as string[] | undefined) ?? []).join(",")}]\n` +
+    `  server     ${server.url ?? "not configured"}${server.link ? ` link=${server.link.state}` : ""}\n` +
+    `  goals      ${active} active, ${goals.length} in memory\n`);
+  return 0;
+}
+
+/* ------------------------------------------------------------------ *
+ * token rotate / env refresh
+ * ------------------------------------------------------------------ */
+async function cmdTokenRotate(mcp: boolean): Promise<number> {
+  const which = mcp ? "mcp" : "api";
+  const core = await findCore();
+  if (core) {
+    if (!versionGate(core, true)) return 1;
+    const res = await apiFetch(core, "/api/admin/token/rotate", {
+      method: "POST", body: { which },
+    });
+    const body = await res.json() as { ok: boolean; error?: { message?: string } };
+    if (!body.ok) {
+      process.stderr.write(`[rao] ${body.error?.message ?? "token rotation failed"}\n`);
+      return 1;
+    }
+  } else {
+    rotateCredential(mcp ? "mcpToken" : "apiToken");
+  }
+  const creds = loadCredentials();
+  process.stdout.write(
+    `rotated the ${which === "api" ? "local API" : "MCP"} token` +
+    `${core ? "" : " (rao core is not running; the file is read at its next start)"}\n` +
+    `  stored in: ${statePaths().credentials}\n` +
+    `  new token: ${which === "api" ? creds.apiToken : creds.mcpToken}\n`);
+  return 0;
+}
+
+async function cmdEnvRefresh(): Promise<number> {
+  const handover: { PATH: string; PATHEXT?: string } = { PATH: process.env.PATH ?? "" };
+  const pathext = process.env.PATHEXT;
+  if (pathext) handover.PATHEXT = pathext;
+  if (!handover.PATH) {
+    process.stderr.write("[rao] PATH is empty in this shell; nothing captured\n");
+    return 1;
+  }
+  const core = await findCore();
+  if (core) {
+    if (!versionGate(core, true)) return 1;
+    const res = await apiFetch(core, "/api/env/refresh", { method: "POST", body: handover });
+    const body = await res.json() as { ok: boolean; error?: { message?: string } };
+    if (!body.ok) {
+      process.stderr.write(`[rao] ${body.error?.message ?? "env refresh failed"}\n`);
+      return 1;
+    }
+  } else {
+    await saveEnvSnapshot(handover);
+  }
+  process.stdout.write(
+    `environment snapshot saved to ${statePaths().env} ` +
+    `(PATH${handover.PATHEXT ? " + PATHEXT" : ""})\n`);
+  return 0;
+}
+
+/* ------------------------------------------------------------------ *
+ * run (one-shot remote execution, through the core)
  * ------------------------------------------------------------------ */
 async function cmdRun(device: string, command: string, timeoutMs: number): Promise<number> {
-  const reg = new DeviceRegistry();
-  await reg.reload();
-  const dev = reg.require(device);
-  const orch = new Orchestrator({
-    registry: reg,
-    transport: new SshTransport(dev.rdaDir || defaultRdaDir()),
-    runsDir: runsDir(),
-  });
-  const goal = {
-    protocol: "rao/1",
+  const ensured = await ensureCore({ cliEntry: selfCliEntry() });
+  if (!ensured.core) {
+    process.stderr.write(`[rao] ${ensured.error}\n`);
+    return 1;
+  }
+  const core = ensured.core;
+  if (!versionGate(core, true)) return 1;
+
+  // the device's default workspace comes from the core's device directory
+  let workspace: string | undefined;
+  try {
+    const res = await apiFetch(core, "/api/devices");
+    const body = await res.json() as { data?: { devices?: Array<Record<string, unknown>> } };
+    const d = body.data?.devices?.find((x) => x.id === device);
+    if (typeof d?.workspace === "string" && d.workspace) workspace = d.workspace;
+  } catch { /* optional */ }
+
+  const goal: Record<string, unknown> = {
     objective: `rao run: ${command}`,
     agent: "builtin",
-    workspace: dev.workspace,
     constraints: { timeoutMs, stepTimeoutMs: timeoutMs },
     plan: {
       planner: "main-agent",
@@ -230,22 +429,66 @@ async function cmdRun(device: string, command: string, timeoutMs: number): Promi
       }],
     },
   };
-  const [d] = orch.dispatch([device], goal);
-  const run = orch.getRun(d!.goalId)!;
-  const finished = await run.waitTerminal(timeoutMs + 30_000);
-  if (!finished) {
-    process.stdout.write(`[rao] goal did not finish in time; state=${run.state}\n`);
+  if (workspace) goal.workspace = workspace;
+
+  const res = await fetch(`${localApiUrl(core)}/api/goals`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${loadCredentials().apiToken}`,
+      "content-type": "application/json",
+      "x-rao-client": "rao-run",
+    },
+    body: JSON.stringify({ operationId: randomUUID(), deviceIds: [device], goal }),
+  });
+  const body = await res.json() as {
+    ok: boolean;
+    data?: { goalIds: string[] };
+    error?: { code?: string; message?: string; retryable?: boolean };
+  };
+  if (!body.ok || !body.data?.goalIds?.length) {
+    const e = body.error;
+    process.stderr.write(`[rao] ${e?.code ? `${e.code}: ` : ""}${e?.message ?? `dispatch failed (${res.status})`}\n`);
     return 1;
   }
-  const res = (run.result ?? {}) as { status?: string; summary?: string };
-  process.stdout.write(`[rao] status: ${res.status}\n`);
-  if (res.summary) process.stdout.write(`[rao] summary: ${res.summary}\n`);
-  for (const ev of run.chan?.events ?? []) {
-    if (ev.kind === "step_result" && (ev.data as Record<string, unknown>).stdoutTail) {
-      process.stdout.write(`[out] ${String((ev.data as Record<string, unknown>).stdoutTail).trim()}\n`);
+  const goalId = body.data.goalIds[0]!;
+  process.stdout.write(`[rao] goal ${goalId} dispatched to ${device}\n`);
+
+  const terminal = ["done", "failed", "timeout", "cancelled"];
+  const deadline = Date.now() + timeoutMs + 60_000;
+  let st: Record<string, unknown> | null = null;
+  for (;;) {
+    let r: Response;
+    try {
+      r = await apiFetch(core, `/api/goals/${encodeURIComponent(goalId)}`);
+    } catch (err) {
+      process.stderr.write(`[rao] lost the core while waiting for ${goalId}: ${String((err as Error)?.message ?? err)}\n`);
+      process.stderr.write(`[rao] the goal keeps running if the core does; check with \`rao status\` after it is back\n`);
+      return 1;
+    }
+    const j = await r.json() as { ok: boolean; data?: Record<string, unknown>; error?: { message?: string } };
+    if (!j.ok) {
+      process.stderr.write(`[rao] ${j.error?.message ?? `status failed (${r.status})`}\n`);
+      return 1;
+    }
+    st = j.data!;
+    if (terminal.includes(String(st.state))) break;
+    if (Date.now() >= deadline) {
+      process.stdout.write(`[rao] goal did not finish in time; state=${String(st.state)} (goalId ${goalId})\n`);
+      return 1;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  const res2 = (st.result ?? {}) as { status?: string; summary?: string };
+  const status = res2.status ?? String(st.state);
+  process.stdout.write(`[rao] status: ${status}\n`);
+  if (res2.summary) process.stdout.write(`[rao] summary: ${res2.summary}\n`);
+  for (const ev of (st.events as Array<{ kind?: string; data?: Record<string, unknown> }> | undefined) ?? []) {
+    if (ev.kind === "step_result" && ev.data?.stdoutTail) {
+      process.stdout.write(`[out] ${String(ev.data.stdoutTail).trim()}\n`);
     }
   }
-  return res.status === "success" ? 0 : 1;
+  if (st.error && status !== "success") process.stdout.write(`[rao] error: ${String(st.error)}\n`);
+  return status === "success" ? 0 : 1;
 }
 
 /* ------------------------------------------------------------------ *
@@ -400,13 +643,14 @@ async function cmdRevoke(
  * mcp (stdio bridge to the core, DESIGN-V2 §9.2)
  * ------------------------------------------------------------------ */
 async function cmdMcp(): Promise<number> {
-  const core = await findCore();
-  if (!core) {
-    process.stderr.write("[rao-mcp] no rao core is running on this machine; start it with `rao start`\n");
+  // §13.6: no core -> start one (unless a service manages it)
+  const ensured = await ensureCore({ cliEntry: selfCliEntry() });
+  if (!ensured.core) {
+    process.stderr.write(`[rao-mcp] ${ensured.error}\n`);
     return 1;
   }
   const creds = loadCredentials();
-  return runStdioBridge(core, creds.mcpToken);
+  return runStdioBridge(ensured.core, creds.mcpToken);
 }
 
 /* ------------------------------------------------------------------ *
@@ -519,6 +763,55 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     .option("--quiet", "除错误外不输出（服务管理器托管时用）", false)
     .action(async (opts: { quiet: boolean }) => {
       process.exitCode = await runCore({ quiet: opts.quiet });
+    });
+
+  program
+    .command("start")
+    .description("后台启动 rao core 并等它就绪")
+    .action(async () => {
+      process.exitCode = await cmdStart();
+    });
+
+  program
+    .command("stop")
+    .description("停止 rao core（drain：等进行中的 goal 结束，超时后取消并回收）")
+    .action(async () => {
+      process.exitCode = await cmdStop();
+    });
+
+  program
+    .command("restart")
+    .description("重启 rao core（drain 旧进程，再以当前 CLI 的版本启动）")
+    .action(async () => {
+      process.exitCode = await cmdRestart();
+    });
+
+  program
+    .command("status")
+    .description("显示 rao core 的运行状态")
+    .action(async () => {
+      process.exitCode = await cmdStatus();
+    });
+
+  const token = program
+    .command("token")
+    .description("本地凭据管理");
+  token
+    .command("rotate")
+    .description("轮换本地 API token（--mcp 轮换 MCP token）；运行中的 core 立即生效")
+    .option("--mcp", "轮换 MCP 客户端的 token", false)
+    .action(async (opts: { mcp: boolean }) => {
+      process.exitCode = await cmdTokenRotate(opts.mcp);
+    });
+
+  const env = program
+    .command("env")
+    .description("工具环境快照（服务启动拿不到用户 profile 的 PATH）");
+  env
+    .command("refresh")
+    .description("把当前 shell 的 PATH（Windows 含 PATHEXT）写入 core/env.json")
+    .action(async () => {
+      process.exitCode = await cmdEnvRefresh();
     });
 
   program

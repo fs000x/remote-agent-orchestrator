@@ -27,7 +27,8 @@ import { registryTokenPath, RegistryTransport } from "../registry/server.js";
 import { buildNodeTransport } from "../transports/select.js";
 import type { Transport } from "../orchestrator.js";
 import { loadConfig, parseConfig, saveConfig, type CoreConfig } from "./config.js";
-import { loadCredentials, type Credentials } from "./credentials.js";
+import { loadCredentials, saveCredentials, type Credentials } from "./credentials.js";
+import { generateToken } from "./credentials.js";
 import { loadEnvSnapshot, saveEnvSnapshot, type EnvHandover, type EnvSnapshot } from "./env.js";
 import { EnvHandoverSchema } from "./env.js";
 import { CORE_SERVICE } from "./instance.js";
@@ -433,6 +434,19 @@ export class CoreService {
 
   async envSnapshot(): Promise<EnvSnapshot | null> {
     return loadEnvSnapshot(this.paths.env);
+  }
+
+  /** rotate one of the two local tokens. The running core is the only
+   *  authority on what it accepts, so the change is made here and saved at
+   *  once; the old value stops working with the next request. */
+  async rotateToken(which: "api" | "mcp"): Promise<{ which: "api" | "mcp"; rotated: true }> {
+    const key = which === "api" ? "apiToken" : "mcpToken";
+    const next = generateToken();
+    this.creds[key] = next;
+    saveCredentials(this.creds, this.paths.credentials);
+    this.log.addSecret(next);
+    this.log.info(`${which} token rotated`);
+    return { which, rotated: true };
   }
 
   /** POST /api/env/refresh: take the caller's PATH (and PATHEXT) */
