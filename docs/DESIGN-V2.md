@@ -1537,9 +1537,19 @@ CI 矩阵已包含三个进程闸门，尚未在 GitHub 上运行。
 - 测试环境：undici 的 keep-alive 连接池在端口复用时可能复用上一个 server 的
   死连接，核心 HTTP 测试的 `call()` 在 fetch 失败时重试一次。
 
+真机记录（2026-12-14，Linux 设备 `diablo-100`，Ubuntu 20.04，Node 20.20.2；
+Windows 发起端 192.168.0.18）：`rao server init` + 前台 `rao server`（9700）在
+Windows 上；`rao server bundle` 分别签发 `win-init`（initiate,admin）与
+`diablo-100`（execute）；Linux 上 `rao join` + `rao core` 经局域网拨入并
+`live`（注册成功后一次性 token 已丢弃）；Windows 上 `rao run --device diablo-100
+'echo cross-machine-v2-ok'` 由 Linux core 内 executor 执行并返回 success；`rao
+server revoke diablo-100` 后设备侧日志显示 `NODE_REVOKED … revoked:true`，随后
+dispatch 失败 `NODE_OFFLINE`。另外 Linux 工作副本里本机的 `cluster-verify.mjs`
+（两个 core + server 同机）17 项通过。系统级常驻（systemd 用户单元 / linger）
+与安装器留到 P3。
+
 仍然欠着的：macOS 上的所有验证（等 CI 首次运行与真机）；P3 的 Web UI、三平台
-安装器、`rao doctor` 平台检查、`engines >=20.19.0`、部署文档其余章节；真实
-Linux 设备上的 v2 集群验证见 §19.4 之后的真机记录（见提交说明）。
+安装器、`rao doctor` 平台检查、`engines >=20.19.0`、部署文档其余章节。
 
 ---
 

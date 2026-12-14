@@ -651,4 +651,8 @@
   前台 server、CLI 签发 bundle、两个独立状态目录 join、两个 core 经 rao-link/2
   上线、目录下发、`rao run` 由对端 core 的 executor 执行、硬杀发起端 core 后
   重启恢复、`rao server revoke` 立即断链、审计。
-- 未验证：macOS；真实 Linux 设备上的 v2 跨机流程（P3 环境验证时做）。
+- 真机跨机（2026-12-14）：Windows（192.168.0.18）上的 `rao server` + `win-init`
+  节点派发 `rao run --device diablo-100 'echo cross-machine-v2-ok'`，由 Linux
+  设备 `diablo-100` 的 `rao core` executor 执行成功；`rao server revoke
+  diablo-100` 后设备日志 `NODE_REVOKED … revoked:true`，再派发 `NODE_OFFLINE`。
+- 未验证：macOS；系统级常驻（systemd/任务计划/launchd，P3）。

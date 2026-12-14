@@ -30,6 +30,7 @@ import { formatMigrateReport, migrateState } from "./core/migrate.js";
 import { isExpired, parseJoinBundle, ROLES } from "./core/join.js";
 import { NODE_ID_PATTERN } from "./core/config.js";
 import { statePaths } from "./core/paths.js";
+import { writeFileAtomic } from "./core/jsonfile.js";
 import { runStdioBridge } from "./mcp/bridge.js";
 import {
   RegistryServer, initServerData, loadServerConfig, serverPaths,
@@ -441,6 +442,12 @@ async function cmdServerInit(opts: {
   if (!/^[^\s:]+:\d{1,5}$/.test(publicAddress)) {
     process.stderr.write(`rao server: invalid --public-host "${publicAddress}" (expected host:port)\n`);
     return 1;
+  }
+  // the address nodes will dial is part of the server's own config: bundles
+  // minted later by `rao server bundle` use it, not 127.0.0.1
+  if (cfg.link.publicAddress !== publicAddress) {
+    cfg.link.publicAddress = publicAddress;
+    await writeFileAtomic(serverPaths(dataDir).config, `${JSON.stringify(cfg, null, 2)}\n`);
   }
   const adminNode = opts.adminNode ?? `admin-${hostname().toLowerCase().replace(/[^a-z0-9._-]/g, "-")}`.slice(0, 64);
   if (!NODE_ID_PATTERN.test(adminNode)) {
