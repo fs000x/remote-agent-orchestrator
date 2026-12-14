@@ -1438,6 +1438,61 @@ T1–T4、T6 通过（T5 需要 `claude`，设备上没有）；`registry-verify
 仍然欠着的：macOS 上的一切；Windows 引号开头的步骤命令（P2）；Job Object
 （§11.6）。AGENTS.md 按计划没动。
 
+### 19.3 P1 实施记录（2026-12-14）
+
+P1 在分支 `feature/v2.0.0` 上分六个提交：P1-a 基础件（`f63b0fd`）、P1-b 派发
+即落盘与恢复（`58dfc49`）、测试平台化修正（`be5a461`）、P1-c core 进程
+（`ab7e607`）、P1-d MCP over HTTP 与 stdio 桥（`e4542c2`）、P1-e CLI
+（`90974b1`）、P1-f CI 矩阵与文档。Windows 上 311 个用例；Linux（Ubuntu
+20.04，Node 20.20.2）在 P1-c 快照上 290 个用例（P1-d/e 之后在 Linux 上复跑
+见提交说明）；类型检查与构建通过。闸门：`core-verify.mjs`（真实 core 进程，
+30 项）、`cli-verify.mjs`（CLI 生命周期与版本握手，20 项）、
+`recovery-verify.mjs` 与 `run-verify.mjs` 在真机 `diablo-100` 上通过。
+**macOS 没有在本机跑过**：CI 矩阵（`.github/workflows/ci.yml`，三平台 + 两个
+进程闸门）已写好，尚未在 GitHub 上运行。
+
+| 项 | 结果 | 与计划的出入 |
+|---|---|---|
+| 单实例 | 端口即互斥量：9730/9731 依次绑 `127.0.0.1` 与 `::1`（一个 `http.Server` 不能监听两次，故各一个 server 同一个 handler）；两个 core 并发启动时第二个探测到 health 后打印端口退出 0；被非 rao 程序占用则报错退出 1；Windows `EACCES` 给 excludedportrange 提示 | `runtime.json` 仍是发现用；health 额外带 `service: "rao-core"` 以便与任意 200 响应区分 |
+| 本地 API（§9.1） | `/api/health` 免鉴权；其余全部 Bearer 本地 API token；Host 必须回环名、Origin 必须是本地 UI（或不存在）、`Sec-Fetch-Site: cross-site` 拒绝；统一信封 + 稳定错误码；SSE `?afterSeq=` 续传，被裁剪的区间回 snapshot | 新增 `POST /api/admin/token/rotate` 与 `PUT /api/config` 的 JSON merge patch 语义；`operationId` 复用异参给出新错误码 `OPERATION_ID_CONFLICT`（409） |
+| MCP over HTTP（§9.2） | 每会话一个 `McpServer` + `StreamableHTTPServerTransport`（`enableJsonResponse`）；Bearer MCP token，本地 API token 被拒；初始化应答的 `clientInfo.name` + session id 记为 goal 的 `origin`；空闲 30 分钟回收会话；9 个工具的 name/签名/结果形状沿用 v1 | SDK 的 DNS rebinding 选项已弃用，Host/Origin 检查自己做；MCP 错误仍放在工具结果的 `{error, code, retryable}` 里（v1 形状） |
+| stdio 桥（§9.2） | `rao mcp` 只做转发；读泵死亡或 stdout 出错 `exit(3)`；坏 JSON 回 parse error；core 不可达回可重试错误；版本偏斜时读告警、变更型调用拒绝并提示 `rao restart` | 原先 CLI 里的嵌入式 MCP server（`src/mcp/server.ts`）不再从 CLI 可达，模块保留到 P2 与 SSH 一起删 |
+| 统一链路 NodeLink | `RegistryClient` 移到 `src/core/nodelink.ts`，新增 `status()`、`state/nodes` 事件、发送计数到上限前重拨；旧导入路径保留为 re-export | P1 仍跑 v1 的注册线（`noise-ik-v1`）、身份仍是 v1 的 `node-key.json` / `master-token`；`rao-link/2` 在 P2 |
+| 派发即落盘与恢复（§15.1） | 派发即写记录；`running` 在发给执行端之前落盘；其余状态变化 ≤1 秒；终态立即写并带事件流。重启后 `recover()` 对非终态 goal 走 `openResumeSession` 重连，**从不重发**；恢复预算 10 分钟按时间而非次数；执行端回 `unknown goalId` 立即失败 | 盘上是 `queued` 的 goal 说明它从未离开本机（`running` 先于发送落盘），重启后直接 `failed`；设备不在目录时等待目录刷新（每 5 s，至预算用完）而不是立即判死 |
+| drain 与版本握手（§15.4） | `POST /api/admin/drain` 先拒新单（`CORE_DRAINING`，可重试）再应答；运行中的 goal 等 `drainTimeoutSec`，超时取消并回收；释放链路、落账本、删 `runtime.json`。CLI 主版本不同或比 core 新：写命令拒绝并提示 `rao restart`，读命令告警，`stop/restart` 永不被拒 | `rao stop` 的 drain 期间 goal 被取消时错误信息保留真实原因（`forceCancel` 会把原因写进 `error`） |
+| 状态清理与回执持久化（§15.5） | 内存里终态 run/DAG 1 小时或 500 条淘汰，磁盘记录兜底；`state/ledger.json` 24 小时 / 1 万条；磁盘 goal/DAG 记录 30 天或 2000 个（只删终态），遗留 `.tmp` 1 小时后删 | 启动时清理一次，之后每小时一次；损坏的账本文件视为空账本，不拒绝启动 |
+| 工具环境快照（§13.5） | `core/env.json` 保存 `PATH`（+Windows `PATHEXT`）；`rao env refresh` 经 API 或直接写文件；`executor.env` 覆盖语义与子进程环境构造函数已就位 | **P1 尚未被执行端使用**：执行端还在远端 SSH daemon 里，core 内的 executor 随 P2 来 |
+| `rao run` 走 core | CLI 只调本地 API（`origin` 为 `rao-run`），轮询 `/api/goals/:id` 至终态；找不到 core 时按 §13.6 自动拉起 | 输出里多了 `goal <id> dispatched to <device>` 一行 |
+| 自动拉起（§13.6） | `rao mcp`、`rao run` 在无 core 时以 detached 方式拉起 `rao core --quiet`（继承状态目录与环境），最多等 10 s；`managedBy: service` 与 `autoStart: false` 时不拉起并说明原因 | `rao start` 用 15 s 等待；`managedBy: service` 时提示走服务管理器（`rao service` 命令在 P3） |
+| CI 矩阵 | `.github/workflows/ci.yml`：ubuntu / windows / macos，Node 20，`npm ci` → typecheck → build → test → `core-verify.mjs` → `cli-verify.mjs` | 尚未在 GitHub 上跑过；macOS 本地未验证 |
+
+实施中发现并修掉的（都带用例或闸门）：
+
+- **本地面每个请求都 500**：路由匹配用了 `matchAll` 而正则没有 `g` 标志——
+  只有真实进程冒烟（`core-verify.mjs`）抓到的，单测还没写到那里。
+- **`wrap()` 只在加密会话上计帧数**：明文注册链路的发送计数永远为 0，
+  nonce 回绕保护不生效。改为连接上的每一帧都计数。
+- **嵌套配置段缺失被当成必填**（`executor.workspace`）：补上 `section()` 包裹；
+  键顺序不稳定曾让 `restartRequired` 误报 `node`，改为结构化比较并固定键序。
+- **`remote_status` 的 goalId 直接拼进文件路径**：`../../x` 可读状态目录外的任意
+  `.json`。所有按 id 读写的记录都限制为文件名字符。
+- **失败的 submit/attach 不关闭链路**：每次失败泄漏一条 SSH 连接（恢复重试、
+  离线设备）。`connectAndStart` 失败即关闭；daemon 的 `unknown goalId` 变成
+  `GOAL_NOT_FOUND`，恢复立即结束而不耗完预算。
+- **`devices_list` / 设备接口把 SSH 密码交给模型**（v1 遗留）：core 的设备列表
+  只给 `authConfigured`，绝不带 `auth`。
+- **长驻进程的 `auto` 传输选择**：v1 每进程探测一次 daemon，失败就永久退回
+  spawn 模式（不可 attach）；core 里这意味着开机时设备不在线就永远失去恢复
+  能力。改为按设备决策且 5 分钟后过期；设备不可达不触发回退（`detail.unreachable`）。
+- **`spawn` 模式的 `canResume`**：不可恢复的传输在恢复时立即回 `GOAL_NOT_FOUND`
+  而不是伪装成可重试的链路错误。
+- **`OperationLedger` 冲突错误没有错误码**：新增 `OPERATION_ID_CONFLICT`。
+- **`setState` 对同状态重复记日志**：只有状态迁移才进 `run.log` / SSE。
+
+仍然欠着的：macOS 一切（等 CI 首次运行与真机）；执行端策略与 `rao-link/2`、
+bundle、`rao migrate`（P2）；Web UI、安装器、`rao doctor` 平台检查与
+`engines >=20.19.0`（P3）。AGENTS.md 按计划没动（P2 随命名与传输修订）。
+
 ---
 
 ## 20. 验收测试清单

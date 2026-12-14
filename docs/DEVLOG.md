@@ -527,3 +527,69 @@
   清除，一次性配对连接关闭后 10 秒照样触发，打出 4 条「no register」误报日志。
   现在连接关闭即清除。
 - **未验证**：macOS 上的任何行为（没有设备）。
+
+## v2 P1 (2026-12-14) — core 化
+
+> 按 `docs/DESIGN-V2.md` §19 的 P1 清单分六个提交落在 `feature/v2.0.0`：
+> P1-a `f63b0fd` 基础件 → P1-b `58dfc49` 落盘与恢复（+ `be5a461` 测试平台化）
+> → P1-c `ab7e607` core 进程 → P1-d `e4542c2` MCP HTTP 与 stdio 桥
+> → P1-e `90974b1` CLI → P1-f CI 与文档。逐项结果见 DESIGN-V2 §19.3。
+
+### 形状
+
+- 每台机器一个 `rao core`：一份节点身份与链路、一个编排器、一份 operationId
+  账本、两个只绑回环的端口（9730 本地 API / 9731 MCP over HTTP）。CLI、UI、
+  MCP 宿主都只是它的客户。
+- `src/core/`：`paths`（`~/.rao` 布局）、`jsonfile`（原子写 + 严格 JSON +
+  Redactor）、`config`（`core/config.json`）、`credentials`（两个 token）、
+  `log`（脱敏、10 MB×5）、`nodelink`（原 `RegistryClient`）、`env`（工具环境
+  快照）、`schemas`（API 与 MCP 共用的输入形状）、`service`（CoreService：
+  两个前端共用的操作）、`httpguard`/`http`（本地 API + SSE）、`mcp`（每会话
+  传输）、`tools`（9 个工具）、`instance`（端口互斥 + runtime.json）、
+  `main`（进程）、`client`（CLI 找 core、版本握手、自动拉起）、`state`
+  （磁盘清理）。
+- `rao mcp` 变成纯 stdio 桥（`src/mcp/bridge.ts`），转发到 9731；读泵死亡
+  `exit(3)`。`remote_collect` 默认 25 秒，未完成的 goal 返回 `pending`。
+- 调度语义的 v2 增量都在 `src/orchestrator.ts`：派发即落盘、终态立即写、
+  `recover()` 重连不重发（10 分钟时间预算）、内存同步/清理、`draining` 拒新单、
+  `lookup()` 磁盘兜底。
+- P1 仍是过渡态：执行端还在 v1 的 SSH daemon 里，链路还是 v1 线和 v1 配对
+  身份（`node-key.json` / `master-token`），设备来自 `legacy.devicesJson`。
+  `rao-link/2`、bundle、core 内 executor、`rao migrate` 在 P2。
+
+### 实现中抓到的问题（都修了并带用例/闸门）
+
+1. 本地 API 每个请求 500：路由匹配用 `matchAll` 而正则没有 `g`。只有真实进程
+   冒烟 `core-verify.mjs` 抓到。
+2. `NodeLink.wrap()` 只在加密会话上计帧，明文注册链路的 nonce 回绕保护永不
+   触发。改为每帧都计。
+3. 缺失的嵌套配置段（`executor.workspace`）被 zod 当必填；修完又碰到键序不稳
+   让 `restartRequired` 误报 `node`，改结构化比较并固定键序。
+4. `remote_status` 的 `goalId` 未校验直接拼路径（`../../x` 可读任意 `.json`）。
+5. `DaemonChannelBase.connectAndStart` 失败不关链路，每次失败泄漏一条 SSH 连接；
+   daemon 的 `unknown goalId` 改为 `GOAL_NOT_FOUND`，恢复立即失败。
+6. `devices_list`/设备接口把 SSH 密码交给模型（v1 遗留）；core 的设备列表只给
+   `authConfigured`。
+7. 长驻进程里 `transportMode: auto` 的 v1 行为是每进程探测一次 daemon、失败就
+   永久 spawn 模式（不可 attach）——改为按设备、5 分钟过期；设备不可达不回退。
+8. 重启恢复遇到「设备还没出现在节点目录」时不能立刻判死：改为留在盘上每 5 秒
+   重试至恢复预算用完。
+9. 失败/attach 的 `GOAL_NOT_FOUND` 在恢复预算内也会立即失败（不再耗完预算）。
+10. `setState` 对同状态重复记日志（SSE 多出重复条目），只记状态迁移。
+11. Linux 上 `rename` 文件到非空目录是 `EISDIR`（不重试），Windows 是 `EPERM`
+    （重试）——第一版重试用例只在 Windows 成立，改成用 stub 强制瞬时错误来测。
+
+### 验证
+
+- Windows：311 用例全绿，`core-verify.mjs`（真实 core 进程，30 项）与
+  `cli-verify.mjs`（20 项）通过。
+- Linux（Ubuntu 20.04，Node 20.20.2）：P1-c 快照 290 用例全绿，`core-verify`
+  含 `[::1]:9730` 通过；p1-f 提交后在 Linux 上复跑全量（见该提交）。
+- 真机 `diablo-100`（经 SSH daemon 传输）：
+  - `recovery-verify.mjs`：进程 A 派发 8 秒 goal 后不收尾硬退出，进程 B 3 ms
+    恢复、重新 attach、回放 started/progress/step_result/result 落盘 done；
+    未知 goal 369 ms 失败。
+  - `run-verify.mjs`：`rao start` → `rao run --device diablo-100 'echo core-run-ok'`
+    → 记录 `done`（origin `rao-run`）→ `rao status` → `rao stop` 全通过。
+- CI 矩阵已写入 `.github/workflows/ci.yml`（三平台 + 两个进程闸门），尚未在
+  GitHub 上运行；**macOS 未本地验证**。

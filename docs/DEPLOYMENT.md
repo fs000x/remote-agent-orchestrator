@@ -7,6 +7,46 @@
 > 仓库不变量见 [../AGENTS.md](../AGENTS.md)，测试政策见
 > [TEST-POLICY.md](TEST-POLICY.md)。
 
+## v2 P1 开发态：`rao core`
+
+> 这一节记录的是 v2 的 P1 阶段：每台机器一个 `rao core` 进程，持有一份
+> 节点身份与链路，对外只开两个回环端口。P1 仍是过渡态——执行端仍走 v1
+> 的 SSH 传输、`config/devices.json` 通过 `legacy.devicesJson` 读入、链路
+> 仍用 v1 的线格式；这些都会在 P2 换成 `rao-link/2` 与 core 内的执行端。
+> 完整设计见 [DESIGN-V2.md](DESIGN-V2.md)。
+
+```bash
+rao start                  # 后台启动 core（或前台 `rao core`）
+rao status                 # 版本、pid、端口、节点、链路、内存中的 goal
+rao stop                   # drain：等进行中的 goal 结束（默认 60 s），超时则取消并回收
+rao restart                # drain 旧进程，再用当前 CLI 的版本启动
+rao mcp                    # stdio 桥：把 MCP 宿主的 stdio 转发到 127.0.0.1:9731/mcp
+rao run --device <id> 'cmd'  # 经 core 派发并等到终态
+rao token rotate [--mcp]   # 轮换本地 API token / MCP token
+rao env refresh            # 把当前 shell 的 PATH（Windows 含 PATHEXT）写进 core/env.json
+```
+
+- 端口：`127.0.0.1:9730`（本地 API + 本地 UI）与 `127.0.0.1:9731`（MCP over
+  HTTP），固定不漂移；实际端口写在 `core/runtime.json`。`rao start` 在本机
+  已有 core 时直接打印其端口并退出 0。
+- 状态目录：`~/.rao/`（Windows `%USERPROFILE%\.rao`；测试用 `RAO_STATE_DIR`）
+  —— `core/config.json`、`core/credentials.json`（本地 API token 与 MCP
+  token，0600）、`core/env.json`、`core/runtime.json`、`core.log`、
+  `state/goals|dags|reports/`、`state/ledger.json`。
+- MCP 宿主可以直连 `http://127.0.0.1:9731/mcp`（`Authorization: Bearer
+  <mcp token>`），也可以继续用 `rao mcp` 的 stdio 桥；两者都只是 core 的
+  窗口，宿主断开或重启不影响 goal。`remote_collect` 默认等 25 秒，没完成的
+  goal 以 `pending` 返回。
+- P1 过渡配置：`core/config.json` 的 `legacy.devicesJson` 指向原有的
+  `config/devices.json`（SSH 设备与 `transportMode` / `rdaDir` /
+  `settings.registry` 继续生效）。`server.url` 为空时用
+  `legacy.devicesJson` 里的 `settings.registry`。
+- 验证闸门（不需要真机）：`node scripts/core-verify.mjs`（真实 core 进程：
+  单实例、鉴权、Host/Origin、MCP、stdio 桥、drain）、`node scripts/cli-verify.mjs`
+  （start/status/token/env/restart/stop、自动拉起、版本握手）、
+  `node scripts/recovery-verify.mjs --device <id>`（硬杀 core 后恢复进行中
+  的 goal）、`node scripts/run-verify.mjs --device <id>`（`rao run` 经 core）。
+
 ## 0. 概念与拓扑
 
 ```
