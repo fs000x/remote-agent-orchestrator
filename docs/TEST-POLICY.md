@@ -7,11 +7,11 @@ v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
 
 | 层 | 位置 | 网络 | 覆盖 |
 |---|---|---|---|
-| L1 单元 | `tests/protocol` / `tests/ledger` / `tests/policy` / `tests/core-foundation` / `tests/migrate` | 无 | schema、账本、执行策略与路径规范化、配置/凭据/日志、迁移 |
+| L1 单元 | `tests/protocol` / `tests/ledger` / `tests/policy` / `tests/core-foundation` / `tests/migrate` / `tests/doctor` / `tests/installers` / `tests/server-cli-config` | 无 | schema、账本、执行策略与路径规范化、配置/凭据/日志、迁移、doctor 平台检查分支、三平台安装器产物（不注册系统服务）、server CLI 配置路径 |
 | L2 编排 | `tests/orchestrator` / `tests/core-recovery` | Fake 传输 | 生命周期、粘性终态、预算、槽位、DAG、报告、派发即落盘、恢复、清理、drain |
 | L3 引擎与执行端 | `tests/runtime_rda` / `tests/executor` / `tests/shell-invocation` | 无 | rda.mjs 引擎、进程树回收、core 内 executor（策略拒绝、去重、attach、注入、EXECUTOR_RESTARTED）、shell 调用 |
 | L4 传输与链路 | `tests/server-v2` / `tests/core-cluster` / `tests/crypto-noise` / `tests/relay` | 仅 127.0.0.1 | rao-link/2 注册/确认/替换/撤销/bundle 拒绝路径、管理帧与 local-admin、路由与台账重建、双 core 端到端、盲转发 |
-| L5 本地面 | `tests/core-http` / `tests/core-mcp` / `tests/jsonfile-rename` / `tests/esm-guard` | 仅回环 | 本地 API + SSE + Host/Origin 守卫、MCP over HTTP（每会话、双客户端、断开续取）、stdio 桥、原子写重试、静态门禁 |
+| L5 本地面 | `tests/core-http` / `tests/core-mcp` / `tests/jsonfile-rename` / `tests/esm-guard` / `web/src/app.test.tsx` | 仅回环 / jsdom | 本地 API + SSE + Host/Origin 守卫、`/api/join` 与 `/api/remote/*`、静态 UI/CSP 托管、MCP over HTTP（每会话、双客户端、断开续取）、stdio 桥、原子写重试、静态门禁、Web UI 组件（token 门、页面渲染、表单） |
 | L6 进程闸门 | `scripts/core-verify.mjs` / `scripts/cli-verify.mjs` / `scripts/cluster-verify.mjs` | 仅回环 + 本机多进程 | 真实 core 进程（单实例、鉴权、MCP、桥、drain）；CLI 生命周期、token、自动拉起、版本握手；集群（init/bundle/join/run/重启恢复/revoke/audit） |
 | L6 手工清单 | `docs/DESIGN-V2.md` §20 手工项 | 真实环境 | 三平台安装器与持续在线、独立 server 浏览器全流程、三平台 `rao restart`/`End Task` 恢复 |
 
@@ -64,6 +64,13 @@ v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
 18. 迁移：v1.1.x 状态目录 → v2 结构（node-key、registry-noise、nodes-noise、
     master-token/nodes/daemon 丢弃、goals 只搬终态、runs 导入），重复运行结果不变；
     `--devices` 只列出并提示删除，不修改文件。
+19. Web UI 与静态托管：`GET /` 带 CSP 且免 token，`/assets/*` 可取，路径穿越被拒；
+    UI token 从 `#token=` 进 sessionStorage 并清理地址栏；`npm run build` 过
+    `scripts/check-web.mjs`（无内联脚本/事件属性、资产存在）；`/api/remote/bundles.create`
+    的一次性 bundle 不被脱敏，而日志与其它响应仍脱敏。
+20. 安装器与 doctor：三平台 unit/plist/XML 产物快照、`--dry-run` 与注入 `exec`
+    不触碰系统；doctor 覆盖通用与 Linux/macOS/Windows 分支（POSIX 凭据权限只在
+    非 win32 宿主实测）。
 
 ## 环境卫生（Windows 教训）
 
@@ -84,14 +91,18 @@ v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
 - 时序敏感的用例用「轮询到条件」而不是固定 `sleep` 后断言，并在断言消息里
   写明等的是什么。
 - 平台专属用例（win32 大小写、POSIX 进程组）在对方平台显式跳过并注明原因；
-  CI 在三个平台上各跑一遍全量用例。
+  CI 在三个平台上各跑一遍全量用例。POSIX 权限相关内容（如 doctor 的 0600 检查）
+  的测试夹具在 POSIX 宿主上显式 chmod 0600，不能依赖 Windows 上的宽松行为。
+- Web 组件测试跑 jsdom，不访问网络；安装器/doctor 测试用注入的 `exec` 与
+  `--dry-run`，不注册或改动真实服务；静态构建检查随 `npm run build` 执行。
 
 ## 当前基线
 
-- 单元/集成：**225 个用例**（`npx vitest run` 全绿；P2 之后在 Windows 上），
-  Windows 与 Linux（Ubuntu 20.04）都跑过全量；macOS 由 CI 矩阵覆盖（尚未在
-  GitHub 上运行过）。
-- 进程闸门（不需要真机）：`core-verify.mjs`、`cli-verify.mjs`、
-  `cluster-verify.mjs` 在 Windows 上通过（Linux 见 P2 记录）。
-- 真机记录：v1.1.9 的 L6（SSH）在 Linux 设备 `diablo-100` 上通过；v2.0.0 的
-  SSH 传输已移除，新链路在真实 Linux 设备上的验证见 DESIGN-V2 §19.4。
+- 单元/集成：**262 个用例**（`npx vitest run` 全绿；25 文件，含 web 组件 6、
+  installers 16、doctor 10、server-cli-config 1），Windows 与 Linux（Ubuntu
+  20.04，Node 20.20.2）都跑过全量；macOS 由 CI 矩阵覆盖（尚未在 GitHub 上运行过）。
+- 进程闸门（不需要真机）：`core-verify.mjs`（32 项）、`cli-verify.mjs`（20 项）、
+  `cluster-verify.mjs`（17 项）在 Windows 与 Linux 上通过。
+- 真机记录：v1.1.9 的 L6（SSH）在 Linux 设备 `diablo-100` 上通过；v2.0.0 在
+  Linux 上验证了 systemd 用户单元 + linger、Windows 上验证了任务计划生命周期，
+  浏览器全流程在 Chromium 内核中走通，详见 DESIGN-V2 §19.4–§19.5。macOS 未验证。

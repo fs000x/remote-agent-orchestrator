@@ -1,15 +1,18 @@
 # RAO v2 架构方案：常驻 core + Web UI（修订版）
 
-> 状态：**方案。P0 已完成并作为 v1.1.9 提交（分支
-> `feature/v1.1.9-p0-hardening`；Windows 与 Linux 全量用例、Linux 真机闸门通过）；
-> P1–P3 未开始。**　目标版本：**v2.0.0**　起草：2026-12-13
+> 状态：**已实施。P0 作为 v1.1.9 提交（分支
+> `feature/v1.1.9-p0-hardening`）；P1–P3 在分支 `feature/v2.0.0` 上提交，
+> 发布版本 v2.0.0。** Windows 与 Linux 全量用例与三个进程闸门通过；真实设备上的
+> Linux systemd、Windows 任务计划与浏览器 UI 流程已验证；**macOS 未验证**（等
+> CI 首次运行与真机）。**　目标版本：**v2.0.0**　起草：2026-12-13
 >
 > 本文是同日初版的修订版。改动来自对初版的可行性评审：补上 Windows，把 server
 > 做成可独立部署的形态，并把评审发现的问题逐条落成设计。goal 语义与事件模型
 > 继续沿用 `DESIGN.md`、`PROTOCOL-NODE.md`；被移除与被替代的部分见 §16、§17。
 >
 > 文中标「待实测」的结论都没有在真机上验证过，对应的验证排在 §19.1 的 V0。
-> P0 的实施结果、与本文不一致之处由 §19.2 记录，以 §19.2 为准。
+> 各阶段的实施结果、与本文不一致之处分别由 §19.2–§19.5 记录；冲突时以实施
+> 记录为准。
 
 ---
 
@@ -30,6 +33,7 @@
 | AGENTS.md 修订 | 只列了 5 处 | 逐条对照后的完整修订表，补上 7 处没列的冲突 | §17 |
 | 配置与分发 | YAML 配置，前端栈未定 | JSON 配置；前端定为 Vite + Preact；不提供官方 Docker 镜像 | §10.4 §12 §14.4 |
 | P0 实施 | — | 九项全部实现并作为 v1.1.9 提交；209 用例在 Windows 与 Linux 上全绿；Linux 真机闸门通过；macOS 未验证；与本文不一致处以 §19.2 为准 | §19.2 |
+| P3 实施 | — | 本地 UI（Vite + Preact，CSP 构建检查）、`/api/join` 与 `/api/remote/*`、三平台服务安装器、`rao doctor` 平台检查、`rao ui`、`engines >=20.19.0`；Windows/Linux 262 用例 + 三闸门通过；Linux systemd/linger、Windows 任务计划、浏览器全流程已验证；macOS 未验证 | §19.5 |
 
 ---
 
@@ -551,6 +555,7 @@ v2.0 **没有任何密码**：登录、cookie、CSRF、口令哈希都不存在�
 | POST | `/api/goals/:goalId/steer`、`/cancel` | 需 `operationId` |
 | GET | `/api/dags/:dagId` | DAG 快照 |
 | GET | `/api/reports` | 聚合报告 |
+| GET | `/`、`/assets/*` | 本地 UI 静态产物（`dist/web`，免 token；CSP；`/api/*` 仍要 Bearer） |
 | GET | `/api/logs?tail=N` | 日志尾，脱敏后 |
 | POST | `/api/admin/drain` | 进入 drain 并退出（§15.4） |
 | ANY | `/api/remote/<op>` | 转发为管理帧（§6.5），要求本机持有该 server 的 `admin` 角色 |
@@ -561,6 +566,10 @@ v2.0 **没有任何密码**：登录、cookie、CSRF、口令哈希都不存在�
 {"ok": true, "data": {}}
 {"ok": false, "error": {"code": "...", "message": "...", "retryable": false, "details": {}}}
 ```
+
+响应经 Redactor 脱敏；唯一例外是 `/api/remote/bundles.create` 的一次性签发响应
+（§6.5：bundle 文本只在这一刻交给管理员 UI，日志与其余响应仍脱敏，见 §19.5 与
+AGENTS.md §3）。
 
 `operationId` 的幂等语义沿用 AGENTS.md §5：同 key 同参得同回执，同 key 异参被拒。
 它的范围是变更型操作，即派发、steer、cancel 与 DAG，经 MCP 工具和本地 API
@@ -1550,6 +1559,89 @@ dispatch 失败 `NODE_OFFLINE`。另外 Linux 工作副本里本机的 `cluster-
 
 仍然欠着的：macOS 上的所有验证（等 CI 首次运行与真机）；P3 的 Web UI、三平台
 安装器、`rao doctor` 平台检查、`engines >=20.19.0`、部署文档其余章节。
+
+### 19.5 P3 实施记录（2026-12-14）
+
+P3 在分支 `feature/v2.0.0` 上：代码提交（本地 API 补齐、本地 UI 静态托管、
+Vite + Preact 前端、三平台服务安装器、`rao doctor` 平台检查、`rao ui`、
+`engines >=20.19.0`）+ 文档与 v2.0.0 版本提交。Windows 上 **262 个用例**
+（含 `tests/installers.test.ts` 16、`tests/doctor.test.ts` 10、
+`web/src/app.test.tsx` 6、`tests/server-cli-config.test.ts` 1，以及
+`tests/core-http.test.ts`、`tests/core-cluster.test.ts` 的 P3 增量）全绿；
+Linux（Ubuntu 20.04，Node 20.20.2）在最终快照上同样 **262 个用例**全绿。进程闸门：
+`core-verify.mjs`（32 项：新增 GET / 的 UI/CSP 与模块资源检查）、
+`cli-verify.mjs`（20 项）、`cluster-verify.mjs`（17 项）在 Windows 与 Linux
+上全部 PASS；`npm run build` 末尾由 `scripts/check-web.mjs` 检查 CSP 构建规则。
+**macOS 未在本机验证**；CI 矩阵已覆盖三平台（Node 20.19.0、`typecheck` 含
+`web/tsconfig.json`、`build` 含 vite 与 CSP 检查、全部用例与三个闸门），尚未在
+GitHub 上实际运行。
+
+| 项 | 结果 | 与计划的出入 |
+|---|---|---|
+| 本地 API 补齐（§9.1 §10.1） | `POST /api/join`：运行中的 core 校验 bundle 后写凭据/配置并 relink，无需重启；有执行中 goal 时拒绝；注册成功后丢弃一次性 `enrollToken`。`ANY /api/remote/<op>` 经 `NodeLink.adminCall` 转发管理帧（非 admin 节点由 server 回 `ROLE_DENIED` → 403）。`GET /`、`/index.html`、`/favicon.svg`、`/assets/<safe>` 由 core 从 `dist/web` 托管（免 token；Host 校验先于静态；HTML 带 CSP `default-src 'self'; frame-ancestors 'none'`，`nosniff`/`no-store`/`no-referrer`）。`src/core/httpguard.ts` 补齐 v2 错误码的 HTTP 状态映射 | 所有 API 响应仍经 Redactor 脱敏，**唯一例外**是 `/api/remote/bundles.create` 的一次性签发响应（否则 UI 拿到的是 `rao-join://***`，无法复制 bundle；日志、状态与其余接口仍脱敏；已写入 AGENTS.md §3 与 §9.1 注记） |
+| Web UI（§10） | `web/`：Vite 5 + Preact + TypeScript SPA，构建到 `dist/web`（按内容哈希的资源名，关闭 modulepreload polyfill）。页面：本机、节点、Goal（派发表单、SSE 事件流、cancel/steer）、报告 / DAG、配置（PUT 合并）、接入（提交 bundle）、日志、Server 管理（overview、节点撤销、bundle 签发/撤销、audit 尾部）；`rao ui [--no-open]` 确保 core 后打印/打开 `http://127.0.0.1:<port>/#token=…` | `#token=` 写入 `sessionStorage` 后用 `history.replaceState` 从地址栏移除；组件测试 6 个（jsdom + `@testing-library/preact`）；不引入浏览器端到端测试框架（按 §10.4，端到端走 §20 手工清单）；`scripts/check-web.mjs` 拒绝内联脚本、内联事件属性与缺失资产 |
+| 三平台安装器（§13.1–§13.4） | `rao service install` / `uninstall`：`--role node`（或 `server`）、`--at logon`（或 `startup`）、`--account`、`--home`、`--data-dir`、`--config`、`--task-name`、`--dry-run`。Linux：节点写 `~/.config/systemd/user/rao-core.service` 并 `systemctl --user enable --now`；server 建 `rao` 用户、写 `/etc/systemd/system/rao-server.service`（`--config /etc/rao/server.json --home /var/lib/rao`，ProtectSystem/ProtectHome/PrivateTmp/PrivateDevices/NoNewPrivileges/RestrictAddressFamilies）。macOS：LaunchDaemon/LaunchAgent plist（节点 `com.rao.core`，server `com.rao.server`，UserName、RunAtLoad、KeepAlive）。Windows：UTF-16LE BOM 的任务计划 XML（`conhost.exe --headless`、`ExecutionTimeLimit=PT0S`、电池不停止、`RestartOnFailure` PT1M ×3、`StartWhenAvailable`、`IgnoreNew`），`schtasks /Create /XML /F`，节点以 `/Run` 启动，server 加 TCP 9700 防火墙规则（仅 node.exe）。`--home` 同时把 CLI 的 `RAO_STATE_DIR` 指向该目录并写入 PATH/PATHEXT 快照；节点写 `managedBy=service`，安装前 drain 停止已有 core；卸载前先 drain（任务计划的结束不会干净终止子进程）再移除并恢复 `managedBy=none`，数据保留；`rao start`/`stop`/`restart`/`status --role server` 操作 server 服务 | 安装器在 `--dry-run` 下不触碰系统且输出生成的产物；`rao start` 对 `managedBy=service` 的节点改走服务管理器（不再自行 spawn）；server 安装准备 `server.json`（缺省默认值）与数据目录；Windows 任务 XML 必须以 UTF-16LE BOM 写出（`schtasks` 对 UTF-8 XML 报编码错误） |
+| `rao doctor` 平台检查（§13.7） | 通用：配置解析与键路径、凭据文件/权限（POSIX 0600）、v1 残留（node-key/master-token 等）与 `config/devices.json`、core 存活/版本握手/draining、链路状态（仅配置了 server.url 时）、core 未运行时的端口占用、环境快照过期；Linux：systemd 用户单元、linger；macOS：白名单含受保护目录、本地网络隐私特征（链路 `EHOSTUNREACH` 且 server 同网段）、LaunchAgent + 同网段提示；Windows：系统代理是否绕过回环、`netsh` 保留端口段是否含 9730/9731、任务计划 XML 关键设置、server 模式的 `icacls` ACL；任一 fail 时退出码 1 | doctor 先打印本地 Agent 注入状态，再输出 `=== rao ===` 检查；平台检查经可注入的 `exec`/`findCore` 在任意宿主测试；POSIX 权限检查只在非 win32 宿主执行；`rao doctor` 的命令帮助仍是一句话概要 |
+| `rao ui`、engines 与 CI（§10.4 §13.6） | `rao ui` 确保 core（遵守 `autoStart`/`managedBy` 边界）后打印/打开带 fragment token 的 URL；`package.json` `engines.node >=20.19.0`，CI 使用 Node 20.19.0；CI 跑 `npm run typecheck`（tsc + `web/tsconfig.json`）、`npm run build`（tsc + runtime + vite + `check-web`）、`npm test`（含 web 组件测试）与三个进程闸门 | 删除 `package.json` 中指向已不存在产物的旧 `exports`（`.` → `dist/index.js`、`./mcp` → `dist/mcpServer.js`） |
+
+实施中发现并修掉的（P3 新增）：
+
+- **统一脱敏把一次性 bundle 也打码**：`LocalApi` 的 `ok()` 对所有 JSON 响应套
+  Redactor，`/api/remote/bundles.create` 返回的 `rao-join://…` 变成
+  `rao-join://***`，UI 无法复制 bundle。改为该签发响应走 `okRaw`（唯一例外，
+  写入 AGENTS.md §3 与 §9.1），日志仍脱敏；`tests/core-cluster.test.ts` 断言该响应
+  可解析为 bundle 且日志中不出现 token 文本。
+- **POSIX 测试夹具权限**：`doctor` 健康节点用例原先以默认 0644 写
+  `credentials.json`，Windows 无权限检查所以通过，Linux 上被真正的 0600 检查
+  判 fail；夹具在 POSIX 上显式 chmod 0600。
+- **Windows 任务卸载残留 core**：`schtasks /End` 结束任务调度器看到的进程，
+  不保证终止其启动的 node 进程，卸载后 core 仍占端口；卸载节点前先用本地 API
+  drain 停止 core（`--home` 也用于定位该状态目录）。
+- **Windows 任务 XML 编码**：`schtasks /Create /XML` 对 UTF-8 文件报
+  `unable to switch encoding`；改为 UTF-16LE BOM + `encoding="UTF-16"` 声明。
+- **Windows 任务无窗口**：动作包装为 `conhost.exe --headless node.exe
+  dist/cli.js core`（避免交互式登录任务弹出控制台窗口）。
+- **server CLI 忽略 `--config`**：`rao server init` 始终读写
+  `<data-dir>/server.json`，系统级安装（`/etc/rao/server.json` +
+  `/var/lib/rao`）时 `--public-host` 写不到服务实际加载的配置；init 与机上管理
+  CLI 改按 `--config`（缺省 `<data-dir>/server.json`）读写配置，数据文件仍在
+  data dir。新增 `tests/server-cli-config.test.ts`。
+- **系统级 server 的文件归属与读取**：init 以 root 运行时数据文件为 root 所有
+  0600，`User=rao` 的服务读不到。installer 对 Linux/macOS server 执行
+  `chown -R <account> <dataDir>` 并把非机密的 `server.json` 写成/设为 0644
+  （`loadServerConfig` 与 init 新建配置也用 0644）；Windows server 安装追加
+  `icacls <dataDir> /inheritance:r /T` 只保留 SYSTEM、Administrators 与任务账户，
+  启动类非 SYSTEM 账户的 LogonType 用 S4U（不保存密码）。
+
+真机与浏览器验证（2026-12-14）：
+
+- **Linux / systemd 用户单元 + linger**（`diablo-100`，Ubuntu 20.04，
+  Node 20.20.2）：临时状态目录 `rao service install --home …`，单元
+  enabled/active，core 运行；新开一条 SSH 会话仍看到同一 pid（linger 生效，
+  验证时开启了 `Linger=yes`）；`rao doctor` 各项 ok；`rao stop` drain 后服务
+  inactive、`runtime.json` 移除；`rao start` 经 systemd 拉起新 pid；`kill -9`
+  后 `Restart=on-failure` 自动拉起新 pid；`rao service uninstall` 停止并移除
+  单元、数据保留。验证结束后已移除临时目录与单元并恢复 linger 设置。
+- **Windows / 任务计划**：临时 `--home` 下 `rao service install` 生成 UTF-16 XML
+  并 `schtasks /Create`、`/Run`，任务 `rao-core` 启动 core
+  （`conhost --headless`），`rao doctor` 检查项通过；`rao stop` drain 后
+  `runtime.json` 消失；`rao service uninstall` 先 drain 停止 core 再删除任务
+  （`schtasks /Query` 确认任务不存在）。
+- **浏览器端到端（Windows，内置浏览器 Chromium 内核）**：临时
+  `rao server init --admin-node … --public-host 127.0.0.1:9700` 与前台 server；
+  管理员节点与执行节点各用独立状态目录的 core；浏览器打开 `rao ui` 给出的
+  `#token=` 地址：首页显示 nodeId/角色/链路 live；节点页显示目录；Server 管理页
+  经链路显示 overview、节点、bundles、审计；在 UI 的「签发 bundle」表单为
+  `ui-exec` 签发 bundle，复制文本用 `rao join` 接入独立目录的 core；在 UI 的
+  「Goal」页向 `ui-exec` 派发 `echo ui-browser-ok`，SSE 实时显示 `step_result`
+  （stdoutTail `ui-browser-ok`）与 `done`；刷新页面后 token 从 sessionStorage
+  恢复（地址栏无 token）；在 Server 管理页点击撤销 `ui-exec` 并在原生 confirm
+  中确认后，server 节点目录显示 `online:false, revoked:true`，执行端链路被切断。
+  临时 server、core 与状态目录已清理。
+- **未验证**：macOS 上的所有内容（launchd、Local Network Privacy、受保护目录、
+  全量用例）；Windows 任务计划的桌面无窗口、断电与睡眠唤醒后的恢复只验证了
+  XML 设置与任务生命周期，未做真实断电/睡眠实验；GitHub Actions 尚未运行；
+  Chromium 以外的浏览器未测试。
 
 ---
 

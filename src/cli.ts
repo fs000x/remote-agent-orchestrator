@@ -533,7 +533,7 @@ async function cmdServiceInstall(opts: {
       const fs = await import("node:fs");
       fs.mkdirSync(dirname(configPath), { recursive: true });
       if (!fs.existsSync(configPath)) {
-        fs.writeFileSync(configPath, `${JSON.stringify(defaultServerConfig(), null, 2)}\n`, { mode: 0o600 });
+        fs.writeFileSync(configPath, `${JSON.stringify(defaultServerConfig(), null, 2)}\n`, { mode: 0o644 });
       }
       parseServerConfig(JSON.parse(fs.readFileSync(configPath, "utf8")), configPath);
       fs.mkdirSync(dataDir, { recursive: true });
@@ -617,9 +617,10 @@ async function cmdServerInit(opts: {
   nonInteractive?: boolean;
 }): Promise<number> {
   const dataDir = serverDataDir(opts);
+  const configPath = opts.config ?? serverPaths(dataDir).config;
   let cfg;
   try {
-    cfg = await loadServerConfig(serverPaths(dataDir).config);
+    cfg = await loadServerConfig(configPath);
   } catch (err) {
     process.stderr.write(`rao server: ${String((err as Error)?.message ?? err)}\n`);
     return 1;
@@ -633,7 +634,7 @@ async function cmdServerInit(opts: {
   // minted later by `rao server bundle` use it, not 127.0.0.1
   if (cfg.link.publicAddress !== publicAddress) {
     cfg.link.publicAddress = publicAddress;
-    await writeFileAtomic(serverPaths(dataDir).config, `${JSON.stringify(cfg, null, 2)}\n`);
+    await writeFileAtomic(configPath, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o644 });
   }
   const adminNode = opts.adminNode ?? `admin-${hostname().toLowerCase().replace(/[^a-z0-9._-]/g, "-")}`.slice(0, 64);
   if (!NODE_ID_PATTERN.test(adminNode)) {
@@ -697,7 +698,8 @@ function serverAdminCall(
   }
   let port = 9700;
   try {
-    const raw = JSON.parse(readFileSync(paths.config, "utf8")) as { link?: { bind?: string } };
+    const configPath = opts.config ?? paths.config;
+    const raw = JSON.parse(readFileSync(configPath, "utf8")) as { link?: { bind?: string } };
     const bind = raw?.link?.bind ?? "";
     const m = /:(\d{1,5})$/.exec(bind);
     if (m) port = Number(m[1]);

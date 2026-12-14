@@ -138,7 +138,9 @@ export async function loadServerConfig(path: string = serverPaths().config): Pro
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     const cfg = defaultServerConfig();
-    await writeFileAtomic(path, `${JSON.stringify(cfg, null, 2)}\n`);
+    // server.json holds no secrets; a service running as a dedicated user
+    // must be able to read it (the data-dir files stay 0600)
+    await writeFileAtomic(path, `${JSON.stringify(cfg, null, 2)}\n`, { mode: 0o644 });
     return cfg;
   }
   return parseServerConfig(parseJsonStrict(text, path), path);

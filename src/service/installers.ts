@@ -172,7 +172,7 @@ export function windowsTaskXml(o: ArtifactOptions & { role: ServiceRole }): stri
     : `    <LogonTrigger>\n      <Enabled>true</Enabled>\n      <UserId>${xmlEscape(account)}</UserId>\n    </LogonTrigger>`;
   const principalXml = isSystem
     ? `    <Principal id="Author">\n      <UserId>S-1-5-18</UserId>\n      <RunLevel>HighestAvailable</RunLevel>\n    </Principal>`
-    : `    <Principal id="Author">\n      <UserId>${xmlEscape(account)}</UserId>\n      <LogonType>${startup ? "Password" : "InteractiveToken"}</LogonType>\n      <RunLevel>${startup ? "HighestAvailable" : "LeastPrivilege"}</RunLevel>\n    </Principal>`;
+    : `    <Principal id="Author">\n      <UserId>${xmlEscape(account)}</UserId>\n      <LogonType>${startup ? "S4U" : "InteractiveToken"}</LogonType>\n      <RunLevel>${startup ? "HighestAvailable" : "LeastPrivilege"}</RunLevel>\n    </Principal>`;
   return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -302,6 +302,10 @@ export async function installService(ctx: ServiceContext): Promise<ServiceReport
       }
       await run("install", ["-d", "-o", user, "-g", user, dataDir]);
     }
+    // files created by an earlier root `rao server init` must be owned by
+    // the service user; server.json is non-secret config and stays readable
+    await run("chown", ["-R", user, dataDir]);
+    await run("chmod", ["0644", serverConfig]);
     if (await run("systemctl", ["daemon-reload"])) {
       await run("systemctl", ["enable", "--now", "rao-server.service"]);
     }
@@ -323,8 +327,11 @@ export async function installService(ctx: ServiceContext): Promise<ServiceReport
       }
       return report;
     }
+    const user = ctx.user ?? "rao";
     const plist = "/Library/LaunchDaemons/com.rao.server.plist";
-    write(plist, launchdPlist({ ...base, role: "server", label: "com.rao.server", userName: ctx.user ?? "rao" }));
+    write(plist, launchdPlist({ ...base, role: "server", label: "com.rao.server", userName: user }));
+    await run("chown", ["-R", user, dataDir]);
+    await run("chmod", ["0644", serverConfig]);
     await run("launchctl", ["bootstrap", "system", plist]);
     return report;
   }
@@ -345,6 +352,18 @@ export async function installService(ctx: ServiceContext): Promise<ServiceReport
         "dir=in", "action=allow", "protocol=TCP", "localport=9700", `program=${nodeBin}`]);
       if (!added) {
         report.notes.push("firewall rule was not added (needs an elevated prompt); allow TCP 9700 yourself");
+      }
+      // ProgramData lets every local user read by default; a server data dir
+      // holds the identity root and must be restricted (§13.4). Use SIDs so
+      // this works on localized Windows.
+      const grants = ["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"];
+      const acct = ctx.account;
+      if (acct && !/^(SYSTEM|S-1-5-18)$/i.test(acct)) grants.push(`${acct}:(OI)(CI)F`);
+      const aclArgs = [dataDir, "/inheritance:r", "/T"];
+      for (const g of grants) aclArgs.push("/grant:r", g);
+      const aclOk = await run("icacls", aclArgs);
+      if (!aclOk) {
+        report.notes.push("data directory ACL was not tightened; restrict it to SYSTEM, Administrators and the service account");
       }
     } else {
       await run("schtasks", ["/Run", "/TN", taskName]);

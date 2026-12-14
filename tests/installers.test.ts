@@ -110,6 +110,13 @@ describe("Windows Task Scheduler XML", () => {
     expect(xml).toContain("<UserId>S-1-5-18</UserId>");
     expect(xml).toContain("<RunLevel>HighestAvailable</RunLevel>");
     expect(xml).toContain("server --config C:\\ProgramData\\rao\\server.json --home C:\\ProgramData\\rao");
+    const svcUser = windowsTaskXml({
+      ...base, role: "server", at: "startup", account: "PC\\rao",
+      dataDir: "C:\\ProgramData\\rao", serverConfig: "C:\\ProgramData\\rao\\server.json",
+      taskName: "rao-server",
+    });
+    expect(svcUser).toContain("<LogonType>S4U</LogonType>");
+    expect(svcUser).not.toContain("<Password>");
   });
 });
 
@@ -182,6 +189,8 @@ describe("install / uninstall (dry run + injected exec)", () => {
     expect(r.artifacts[0]!.content).toContain("User=rao");
     expect(r.actions).toContain("systemctl daemon-reload");
     expect(r.actions).toContain("systemctl enable --now rao-server.service");
+    expect(r.actions).toContain("chown -R rao /var/lib/rao");
+    expect(r.actions).toContain("chmod 0644 /etc/rao/server.json");
   });
 
   it("a failed service manager call is reported, not thrown", async () => {
