@@ -254,6 +254,7 @@ export class NodeLink {
   private readonly routeAckWaiters = new Map<string, (ack: RouteAck) => void>();
   private readonly receiptWaiters = new Map<string, (receipt: Record<string, unknown>) => void>();
   private readonly listWaiters = new Map<string, (nodes: RegistryNodeInfo[] | null) => void>();
+  private readonly adminWaiters = new Map<string, (reply: Record<string, unknown>) => void>();
   private backoffMs: number;
   private noiseKey: {
     priv: string; pub: string; serverPub: string;
@@ -628,6 +629,15 @@ export class NodeLink {
       fail(`register rejected: ${String(msg.code ?? "")} ${String(msg.message ?? "")}`.trim());
       return;
     }
+    if (type === "admin-reply") {
+      const id = typeof msg.adminReqId === "string" ? msg.adminReqId : undefined;
+      const w = id ? this.adminWaiters.get(id) : undefined;
+      if (w) {
+        this.adminWaiters.delete(id!);
+        w(msg);
+      }
+      return;
+    }
     if (type === "route-ack") {
       const id = msg.routeAckId as string | undefined;
       const w = id ? this.routeAckWaiters.get(id) : undefined;
@@ -816,6 +826,34 @@ export class NodeLink {
         `attach denied: ${ack.reason ?? "unknown"}`, true,
       );
     }
+  }
+
+  /** an admin frame (DESIGN-V2 §6.5): only the server accepts it from a
+   *  node holding the admin role, and the reply is a single admin-reply. */
+  async adminCall(
+    op: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 10_000,
+  ): Promise<{ ok: boolean; data?: unknown; error?: { code?: string; message?: string } }> {
+    if (!this.linkAlive()) {
+      return { ok: false, error: { code: ErrorCode.TransportLost, message: "node link down" } };
+    }
+    const adminReqId = `adm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    return new Promise((resolve) => {
+      this.adminWaiters.set(adminReqId, (reply) => {
+        if (reply.ok) resolve({ ok: true, data: reply.data });
+        else resolve({ ok: false, error: (reply.error ?? {}) as { code?: string; message?: string } });
+      });
+      setTimeout(() => {
+        if (this.adminWaiters.delete(adminReqId)) {
+          resolve({ ok: false, error: { code: ErrorCode.RpcTimeout, message: "admin reply timeout" } });
+        }
+      }, timeoutMs).unref?.();
+      if (!this.sendFrame({ cmd: "admin", op, params, adminReqId })) {
+        this.adminWaiters.delete(adminReqId);
+        resolve({ ok: false, error: { code: ErrorCode.TransportLost, message: "node link down" } });
+      }
+    });
   }
 
   /** the server's directory, or null when no answer arrived in time (the

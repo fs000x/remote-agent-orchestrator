@@ -24,6 +24,7 @@ export interface CoreInfo {
   pid?: number;
   draining: boolean;
   startedAt?: number;
+  link?: Record<string, unknown> | null;
 }
 
 /** the running core of this machine's state directory, or null */
@@ -48,6 +49,7 @@ export async function findCore(): Promise<CoreInfo | null> {
         version: h.version ?? "0.0.0",
         pid: h.pid,
         draining: h.draining === true,
+        link: (h.link ?? null) as Record<string, unknown> | null,
       };
     }
   }

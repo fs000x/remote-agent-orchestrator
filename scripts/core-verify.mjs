@@ -94,6 +94,15 @@ try {
   // 2. guards
   const health = await (await call("/api/health")).json();
   check(health.ok && health.data.service === "rao-core" && health.data.instanceId === rt.instanceId, "/api/health is public and identifies the instance");
+  // the local UI is served from dist/web on the same port, no token for static files
+  const uiRes = await call("/");
+  const uiHtml = await uiRes.text();
+  check(uiRes.status === 200 && uiRes.headers.get("content-security-policy") === "default-src 'self'; frame-ancestors 'none'" &&
+    /<script type="module"[^>]*src="\/assets\//.test(uiHtml), "GET / serves the built UI with the CSP header (no token)");
+  const assetPath = /src="(\/assets\/[^"]+\.js)"/.exec(uiHtml)?.[1];
+  const assetRes = assetPath ? await call(assetPath) : null;
+  check(Boolean(assetPath) && assetRes?.status === 200 && String(assetRes.headers.get("content-type")).includes("javascript"),
+    "the UI's module script asset is served");
   check((await J("/api/node")) === 401, "no token -> 401");
   const wrong = await J("/api/node", H(creds.mcpToken));
   check(wrong === 401, `MCP token on the local API -> 401 (${wrong})`);

@@ -25,7 +25,7 @@ import { loadEnvSnapshot, saveEnvSnapshot, execEnvironment, type EnvHandover, ty
 import { EnvHandoverSchema } from "./env.js";
 import { Executor } from "./executor.js";
 import { ExecutorPolicy } from "./policy.js";
-import { fingerprintOf } from "./join.js";
+import { fingerprintOf, isExpired, parseJoinBundle } from "./join.js";
 import { CORE_SERVICE } from "./instance.js";
 import { FileError } from "./jsonfile.js";
 import { Logger } from "./log.js";
@@ -81,14 +81,14 @@ export class CoreService {
   readonly registry: DeviceRegistry;
   readonly orch: Orchestrator;
   readonly ledger: OperationLedger;
-  readonly transport: Transport;
+  transport: Transport;
   link: NodeLink | null = null;
   executor: Executor | null = null;
   /** the ports this instance listens on; set by the process layer after binding */
   ports: { local: number | null; mcp: number | null } = { local: null, mcp: null };
   draining = false;
   /** fingerprint of the pinned server key (shown by /api/node) */
-  readonly serverFingerprint: string | null;
+  serverFingerprint: string | null;
 
   private lastNodes: RegistryNodeInfo[] = [];
   private cleanupTimer: NodeJS.Timeout | null = null;
@@ -217,6 +217,151 @@ export class CoreService {
       paths, cfg, creds, log, registry, transport, link, executor,
       recoveryBudgetMs: opts.recoveryBudgetMs,
     });
+  }
+
+  private nodeCaps(): Record<string, unknown> {
+    return {
+      host: hostname(),
+      user: safeUser(),
+      workspace: this.cfg.executor.workspace.default || this.cfg.executor.workspace.allow[0] || "",
+      maxConcurrentGoals: this.cfg.executor.maxConcurrentGoals,
+    };
+  }
+
+  private async buildExecutor(nodeId: string): Promise<Executor> {
+    let env: NodeJS.ProcessEnv | null = null;
+    try {
+      const snap = await loadEnvSnapshot(this.paths.env);
+      env = execEnvironment(snap, this.cfg.executor.env);
+    } catch (err) {
+      this.log.warn("env snapshot unreadable; executor uses the core's own environment", { error: String(err) });
+    }
+    const policy = new ExecutorPolicy(this.cfg.executor, nodeId);
+    if (policy.misconfigured) {
+      this.log.warn("executor.workspace.allow is empty: every goal this node receives will be rejected (WORKSPACE_DENIED)");
+    }
+    this.log.info("executor ready", { nodeId, allow: this.cfg.executor.workspace.allow });
+    return new Executor({
+      policy,
+      execDir: this.paths.exec,
+      send: (frame) => this.link?.sendFrame(frame) ?? false,
+      log: (level, msg, fields) => this.log[level](msg, fields),
+      env,
+    });
+  }
+
+  private buildLink(creds: Credentials, cfg: CoreConfig): NodeLink {
+    return new NodeLink({
+      endpoint: cfg.server.url!,
+      nodeId: creds.nodeId!,
+      noiseKey: {
+        priv: creds.priv!, pub: creds.pub!,
+        serverPub: creds.serverPub!, roles: creds.roles ?? cfg.node.roles,
+      },
+      enrollToken: creds.enrollToken ?? null,
+      caps: this.nodeCaps(),
+      executor: { handleFrame: (msg) => this.executor?.handleFrame(msg) },
+      onEnrolled: () => {
+        if (!creds.enrollToken) return;
+        delete creds.enrollToken;
+        saveCredentials(creds, this.paths.credentials);
+        this.log.info("node enrolled: one-time join token discarded");
+      },
+      onUnreachable: async () => {
+        this.log.warn("server unreachable after repeated failed connects", { endpoint: cfg.server.url });
+      },
+    });
+  }
+
+  /** POST /api/join: write the identity and server pin of a bundle, then
+   *  bring the link up with them — no restart needed (DESIGN-V2 §9.1, §7). */
+  async joinBundle(bundleText: string): Promise<Record<string, unknown>> {
+    this.requireNotDraining();
+    const bundle = parseJoinBundle(String(bundleText ?? ""));
+    if (isExpired(bundle)) {
+      throw new RaoError(ErrorCode.JoinTokenExpired, "this bundle has expired; ask for a new one");
+    }
+    if (this.executor && this.executor.runningIds().length) {
+      throw new RaoError(
+        ErrorCode.InvalidMessage,
+        "this node is executing goals; wait for them to finish before joining again",
+      );
+    }
+    const creds = this.creds;
+    if (!creds.priv || !creds.pub || creds.nodeId !== bundle.nid) {
+      // same nodeId re-enrolling keeps its key; a different identity gets a new one
+      const { x25519Generate } = (await import("../runtime/noise.mjs")) as {
+        x25519Generate(): { priv: Buffer; pub: Buffer };
+      };
+      const kp = x25519Generate();
+      creds.priv = kp.priv.toString("base64");
+      creds.pub = kp.pub.toString("base64");
+      this.log.addSecret(creds.priv);
+    }
+    creds.nodeId = bundle.nid;
+    creds.serverPub = bundle.pub;
+    creds.roles = [...bundle.roles];
+    creds.enrollToken = bundle.tok;
+    saveCredentials(creds, this.paths.credentials);
+    this.log.addSecret(creds.serverPub);
+    this.cfg.node.name = bundle.nid;
+    this.cfg.node.roles = [...bundle.roles];
+    this.cfg.server.url = bundle.srv;
+    await saveConfig(this.cfg, this.paths.config);
+    await this.relink();
+    this.log.info("joined server", { nodeId: bundle.nid, roles: bundle.roles, server: bundle.srv, fingerprint: bundle.fp });
+    return {
+      joined: true,
+      nodeId: bundle.nid,
+      roles: [...bundle.roles],
+      server: bundle.srv,
+      fingerprint: bundle.fp,
+    };
+  }
+
+  /** swap the executor (if the role changed) and the link for new credentials */
+  private async relink(): Promise<void> {
+    this.link?.stop();
+    const creds = this.creds;
+    const cfg = this.cfg;
+    const roles = creds.roles ?? cfg.node.roles;
+    const nodeId = creds.nodeId ?? cfg.node.name;
+    if (roles.includes("execute") && !this.executor) {
+      this.executor = await this.buildExecutor(nodeId);
+    } else if (!roles.includes("execute") && this.executor) {
+      await this.executor.cancelAll("node is no longer an executor after re-join");
+      this.executor = null;
+    }
+    this.serverFingerprint = creds.serverPub ? fingerprintOf(creds.serverPub) : null;
+    const joined = Boolean(cfg.server.url && creds.nodeId && creds.priv && creds.pub && creds.serverPub);
+    const link = joined ? this.buildLink(creds, cfg) : null;
+    this.link = link;
+    this.transport = link ? new RegistryTransport(link) : new NoLinkTransport();
+    this.orch.transport = this.transport;
+    if (link) {
+      link.on("state", (s) => {
+        this.log.info(`link ${s}`, { ...link.status() });
+        if (s === "live") void this.nodesArrived();
+      });
+      link.start();
+    } else {
+      this.registry.setNodes([]);
+    }
+  }
+
+  /** ANY /api/remote/<op>: forward an admin frame over the node link (§6.5) */
+  async adminRemote(op: string, params: Record<string, unknown> = {}): Promise<unknown> {
+    if (!this.link) {
+      throw new RaoError(ErrorCode.RoleDenied, "this node is not joined to a server");
+    }
+    const reply = await this.link.adminCall(op, params);
+    if (!reply.ok) {
+      throw new RaoError(
+        (reply.error?.code ?? ErrorCode.InternalError) as never,
+        reply.error?.message ?? "admin operation failed",
+      );
+    }
+    return reply.data;
   }
 
   /* ------------------------------------------------------------------ *

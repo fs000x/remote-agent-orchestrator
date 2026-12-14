@@ -18,6 +18,7 @@ import { loadConfig, saveConfig } from "../src/core/config.js";
 import { loadCredentials, saveCredentials } from "../src/core/credentials.js";
 import { Logger } from "../src/core/log.js";
 import { statePaths } from "../src/core/paths.js";
+import { LocalApi } from "../src/core/http.js";
 import { x25519Generate } from "../src/runtime/noise.mjs";
 
 let root: string;
@@ -27,6 +28,7 @@ let wsB: string;
 let server: RegistryServer;
 let port: number;
 const services: CoreService[] = [];
+const apis: LocalApi[] = [];
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 async function waitFor(pred: () => boolean, ms: number, what: string): Promise<void> {
@@ -121,6 +123,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  for (const a of apis.splice(0)) await a.close().catch(() => {});
   for (const s of services.splice(0)) await s.stop().catch(() => {});
   server.stop();
   rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -212,5 +215,84 @@ describe("two cores, one server", () => {
     const st = await a.status(goalId);
     expect(st.state).toBe("failed");
     expect(String(st.error)).toContain("NODE_OFFLINE");
+  }, 20_000);
+
+  it("a running node joins from the local API (no restart); an admin node manages the server over the link", async () => {
+    // a core that is not joined yet
+    const bareRoot = join(root, "node-bare");
+    const barePaths = statePaths(bareRoot);
+    mkdirSync(barePaths.coreDir, { recursive: true });
+    const cfg = await loadConfig(barePaths.config);
+    cfg.core.localPort = 0;
+    cfg.core.mcpPort = 0;
+    await saveConfig(cfg, barePaths.config);
+    const svc = await CoreService.create({ root: bareRoot, logger: new Logger({ file: null, stderr: false }) });
+    services.push(svc);
+    await svc.start();
+    const api = new LocalApi({ service: svc, webRoot: null });
+    apis.push(api);
+    const apiPort = await api.listen(0);
+    const auth = { authorization: `Bearer ${svc.creds.apiToken}`, "content-type": "application/json" };
+
+    // a dispatch before joining fails cleanly (empty directory)
+    const early = await fetch(`http://127.0.0.1:${apiPort}/api/goals`, {
+      method: "POST", headers: auth,
+      body: JSON.stringify({ operationId: "op-early", deviceIds: ["x"], goal: { objective: "x" } }),
+    });
+    expect(early.status).toBe(404);
+
+    const minted = await adminCall("bundles.create", { nodeId: "late-node", roles: ["initiate", "admin"] });
+    expect(minted.ok).toBe(true);
+    const joined = await fetch(`http://127.0.0.1:${apiPort}/api/join`, {
+      method: "POST", headers: auth,
+      body: JSON.stringify({ bundle: minted.data.bundle }),
+    });
+    const joinedBody = await joined.json() as { ok: boolean; data: Record<string, unknown> };
+    expect(joined.status, JSON.stringify(joinedBody)).toBe(200);
+    expect(joinedBody.data).toMatchObject({ joined: true, nodeId: "late-node", roles: ["initiate", "admin"] });
+    await waitFor(() => svc.link?.linkAlive() === true, 5000, "joined node link live");
+    expect(svc.nodeInfo()).toMatchObject({ nodeId: "late-node", roles: ["initiate", "admin"] });
+    expect(JSON.parse(readFileSync(barePaths.credentials, "utf8")).enrollToken).toBeUndefined();
+    expect(JSON.parse(readFileSync(barePaths.config, "utf8")).server.url).toBe(`127.0.0.1:${port}`);
+
+    // admin frames over the link, via /api/remote/<op>
+    const ov = await fetch(`http://127.0.0.1:${apiPort}/api/remote/overview`, { method: "POST", headers: auth, body: "{}" });
+    const ovBody = await ov.json() as { ok: boolean; data: Record<string, unknown> };
+    expect(ov.status, JSON.stringify(ovBody)).toBe(200);
+    expect(ovBody.data).toMatchObject({ fingerprint: server.fingerprint, linkVersion: 2 });
+    const nodes = await (await fetch(`http://127.0.0.1:${apiPort}/api/remote/nodes.list`, {
+      method: "POST", headers: auth, body: "{}",
+    })).json() as { ok: boolean; data: { nodes: Array<{ nodeId: string; online: boolean }> } };
+    expect(nodes.data.nodes.find((n) => n.nodeId === "late-node")).toMatchObject({ online: true });
+    const tail = await (await fetch(`http://127.0.0.1:${apiPort}/api/remote/audit.tail`, {
+      method: "POST", headers: auth, body: JSON.stringify({ n: 50 }),
+    })).json() as { ok: boolean; data: { lines: Array<{ event: string; nodeId?: string }> } };
+    expect(tail.data.lines.some((l) => l.event === "admin" && l.nodeId === "late-node")).toBe(true);
+    // the UI's one-time bundle issuance response is the only unredacted API
+    // output; the logs still never contain the token text
+    const mintedUi = await fetch(`http://127.0.0.1:${apiPort}/api/remote/bundles.create`, {
+      method: "POST", headers: auth, body: JSON.stringify({ nodeId: "api-exec", roles: ["execute"] }),
+    });
+    const mintedUiBody = await mintedUi.json() as { ok: boolean; data: { bundle: string; nodeId: string } };
+    expect(mintedUi.status, JSON.stringify(mintedUiBody)).toBe(200);
+    expect(mintedUiBody.data.bundle.startsWith("rao-join://")).toBe(true);
+    expect(parseJoinBundle(mintedUiBody.data.bundle)).toMatchObject({ nid: "api-exec", roles: ["execute"] });
+    const logs = await (await fetch(`http://127.0.0.1:${apiPort}/api/logs?tail=200`, { headers: auth })).json() as { data: { lines: string[] } };
+    expect(logs.data.lines.join("\n")).not.toContain(mintedUiBody.data.bundle.slice("rao-join://".length));
+    const bad = await fetch(`http://127.0.0.1:${apiPort}/api/remote/nope.op`, { method: "POST", headers: auth, body: "{}" });
+    expect(bad.status).toBe(400);
+
+    // a node without the admin role is refused the admin frames by the server
+    const a = await joinAndStart({ name: "plain-init", roles: ["initiate"] });
+    const apiA = new LocalApi({ service: a, webRoot: null });
+    apis.push(apiA);
+    const portA = await apiA.listen(0);
+    const denied = await fetch(`http://127.0.0.1:${portA}/api/remote/overview`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${a.creds.apiToken}`, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(denied.status).toBe(403);
+    expect((await denied.json() as { error: { code: string } }).error.code).toBe("ROLE_DENIED");
   }, 20_000);
 });

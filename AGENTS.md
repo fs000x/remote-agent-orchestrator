@@ -38,7 +38,9 @@
   里。server 不持有任何节点的私钥与任何密码。
 - 凭据文件（`core/credentials.json`、`server-key.json`、`local-admin.token`）
   POSIX 上 0600；Windows 上没有该语义，等价物是位于用户 profile 内或由安装器
-  收紧 ACL。日志与 API 响应一律脱敏（bearer、join bundle、注册的密钥）。
+  收紧 ACL。日志与 API 响应一律脱敏（bearer、join bundle、注册的密钥）；唯一
+  例外是回环本地面 `/api/remote/bundles.create` 的一次性签发响应（DESIGN-V2
+  §6.5：bundle 文本只在这一刻交给管理员 UI，仍不落日志也不落盘）。
 - **任何含密钥或 token 的文件不得进仓库**（`config/devices.json` 已不存在；
   `.gitignore` 覆盖 `config/`、`.rao/` 等）。测试一律使用临时目录
   （`RAO_STATE_DIR` / HOME 重定向）。
@@ -119,6 +121,9 @@
   单实例互斥量；实际端口写入 `core/runtime.json`）。
 - **workspace 白名单不得在文档、UI、skill 中称为沙箱或隔离**：它只是防误派发
   的守卫；步骤路径校验以 realpath + `path.relative` 判定，不用字符串前缀。
+- **本地 UI** 由 core 在回环 `localPort` 上托管 `dist/web/`，CSP 为
+  `default-src 'self'; frame-ancestors 'none'`；构建必须经 `scripts/check-web.mjs`
+  检查（无内联脚本/事件属性，产物存在）。`rao ui` 经 URL fragment 传 token。
 
 ## 8. 测试纪律
 

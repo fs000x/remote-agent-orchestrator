@@ -27,7 +27,7 @@ let port: number;
 let token: string;
 let onDrainCalls: number;
 
-async function boot(over: Record<string, unknown> = {}): Promise<void> {
+async function boot(over: Record<string, unknown> = {}, webRoot?: string): Promise<void> {
   mkdirSync(join(root, "core"), { recursive: true });
   writeFileSync(join(root, "core", "config.json"), JSON.stringify({
     node: { roles: ["initiate"] },
@@ -40,7 +40,7 @@ async function boot(over: Record<string, unknown> = {}): Promise<void> {
   service.registry.setNodes([
     { id: "d1", host: "127.0.0.1", user: "u", workspace: "/w", source: "registry", transport: "node", online: true },
   ]);
-  api = new LocalApi({ service, onDrain: () => { onDrainCalls++; } });
+  api = new LocalApi({ service, onDrain: () => { onDrainCalls++; }, ...(webRoot ? { webRoot } : {}) });
   port = await api.listen(0);
   token = service.creds.apiToken;
   await service.start();
@@ -501,6 +501,49 @@ describe("restart", () => {
     expect(run!.state).toBe("done");
     expect(executor.opens).toBe(1);
     expect(executor.attaches).toBe(1);
+  });
+});
+
+describe("local UI hosting and join/remote routes", () => {
+  it("serves the built SPA with CSP, no token needed for static files", async () => {
+    await shutdown();
+    const web = join(root, "web");
+    mkdirSync(join(web, "assets"), { recursive: true });
+    writeFileSync(join(web, "index.html"), '<!doctype html><script type="module" src="/assets/app.js"></script>');
+    writeFileSync(join(web, "assets", "app.js"), "console.log('ui');");
+    await boot({}, web);
+    const index = await fetch(`http://127.0.0.1:${port}/`);
+    expect(index.status).toBe(200);
+    expect(index.headers.get("content-type")).toContain("text/html");
+    expect(index.headers.get("content-security-policy")).toBe("default-src 'self'; frame-ancestors 'none'");
+    expect(await index.text()).toContain("/assets/app.js");
+    const js = await fetch(`http://127.0.0.1:${port}/assets/app.js`);
+    expect(js.status).toBe(200);
+    expect(js.headers.get("content-type")).toContain("text/javascript");
+    // traversal / unknown paths are not served as files
+    expect((await fetch(`http://127.0.0.1:${port}/assets/%2e%2e/%2e%2e/secret`)).status).not.toBe(200);
+    expect((await fetch(`http://127.0.0.1:${port}/api/nope`)).status).not.toBe(200);
+  });
+
+  it("POST /api/join validates the bundle (bad and expired are refused with stable codes)", async () => {
+    const bad = await call("/api/join", { method: "POST", body: { bundle: "not-a-bundle" } });
+    expect(bad).toMatchObject({ status: 400, json: { error: { code: "JOIN_BUNDLE_INVALID" } } });
+    expect((await call("/api/join", { method: "POST", body: {} })).json.error.code).toBe("INVALID_MESSAGE");
+    const { x25519Generate } = await import("../src/runtime/noise.mjs");
+    const kp = x25519Generate();
+    const pub = kp.pub.toString("base64");
+    const { encodeJoinBundle, fingerprintOf } = await import("../src/core/join.js");
+    const expired = encodeJoinBundle({
+      v: 2, srv: "10.0.0.5:9700", pub, fp: fingerprintOf(pub),
+      tok: "t".repeat(32), nid: "n1", roles: ["execute"], exp: 1,
+    });
+    const res = await call("/api/join", { method: "POST", body: { bundle: expired } });
+    expect(res).toMatchObject({ status: 400, json: { error: { code: "JOIN_TOKEN_EXPIRED" } } });
+  });
+
+  it("/api/remote/<op> needs a link (and gets the server's stable code when refused)", async () => {
+    const r = await call("/api/remote/overview", { method: "POST", body: {} });
+    expect(r).toMatchObject({ status: 403, json: { error: { code: "ROLE_DENIED" } } });
   });
 });
 

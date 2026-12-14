@@ -1162,7 +1162,7 @@ export function compareReportNames(a: string, b: string): number {
 
 export class Orchestrator {
   readonly registry: DeviceRegistry;
-  readonly transport: Transport;
+  transport: Transport;
   readonly runsDir: string;
   readonly maxConcurrentGoals: number;
   readonly resumeMax: number;

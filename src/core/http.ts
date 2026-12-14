@@ -21,13 +21,20 @@
  *   GET  /api/reports                     ?action=list|get|diff&file=&fileB=
  *   GET  /api/logs?tail=N                 redacted
  *   POST /api/env/refresh                 take the caller's PATH
+ *   POST /api/join                        {"bundle":"rao-join://…"}
+ *   ANY  /api/remote/<op>                 forward an admin frame (admin role)
  *   POST /api/admin/drain                 stop: drain, then exit
  *   POST /api/admin/token/rotate          {"which":"api"|"mcp"}
+ *   GET  / , /assets/*                    the local UI (dist/web), no token
  *
  * Envelope: {"ok":true,"data":…} or {"ok":false,"error":{code,message,
  * retryable,details}}. Errors carry the stable codes of protocol.ts.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { ErrorCode, LIMITS, RaoError } from "../protocol.js";
 import { tokenEquals } from "./credentials.js";
 import {
@@ -43,6 +50,8 @@ export interface LocalApiOptions {
   service: CoreService;
   /** runs after /api/admin/drain has answered */
   onDrain?: () => void;
+  /** the built UI (dist/web); null = do not serve one (tests) */
+  webRoot?: string | null;
 }
 
 type Handler = (req: IncomingMessage, res: ServerResponse, params: string[]) => Promise<void>;
@@ -153,6 +162,24 @@ export class LocalApi {
       this.ok(res, { draining: true });
       setImmediate(() => this.opts.onDrain?.());
     });
+    this.route("POST", /^\/api\/join$/, async (req, res) => {
+      const body = asRecord(await readJsonBody(req, LIMITS.httpBodyMax));
+      if (typeof body.bundle !== "string" || !body.bundle.trim()) {
+        throw new RaoError(ErrorCode.InvalidMessage, "bundle (rao-join://…) is required");
+      }
+      this.ok(res, await s.joinBundle(body.bundle));
+    });
+    this.route("ANY", /^\/api\/remote\/(?<op>[A-Za-z0-9._-]+)$/, async (req, res, params) => {
+      const method = (req.method ?? "GET").toUpperCase();
+      const body = method === "GET" || method === "HEAD"
+        ? {} : asRecord(await readJsonBody(req, LIMITS.httpBodyMax));
+      const paramsObj = body.params && typeof body.params === "object" && !Array.isArray(body.params)
+        ? body.params as Record<string, unknown>
+        : body;
+      const out = await s.adminRemote(params[0]!, paramsObj);
+      if (params[0] === "bundles.create") this.okRaw(res, out);
+      else this.ok(res, out);
+    });
     this.route("POST", /^\/api\/admin\/token\/rotate$/, async (req, res) => {
       const body = asRecord(await readJsonBody(req, LIMITS.httpBodyMax));
       const which = body.which;
@@ -166,23 +193,29 @@ export class LocalApi {
   /* ---------------- request pipeline ---------------- */
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const guard = checkHost(req) ?? checkOrigin(req, this.allowedOrigins());
-    if (guard) throw guard;
+    const hostGuard = checkHost(req);
+    if (hostGuard) throw hostGuard;
 
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const path = decodeURIComponent(url.pathname);
     const method = (req.method ?? "GET").toUpperCase();
+    // the local UI is static files from dist/web, served without a token
+    if (method === "GET" || method === "HEAD") {
+      if (await this.serveWeb(req, res, path)) return;
+    }
+    const originGuard = checkOrigin(req, this.allowedOrigins());
+    if (originGuard) throw originGuard;
     // exec, not matchAll: the route patterns carry no /g flag
     const matches = this.routes.map((r) => ({ route: r, m: r.pattern.exec(path) }));
     const hit = matches.filter((x): x is { route: Route; m: RegExpExecArray } => x.m !== null);
     if (hit.length === 0) {
       throw new RaoError(ErrorCode.MethodNotFound, `no such route: ${method} ${path}`);
     }
-    const found = hit.find((x) => x.route.method === method);
+    const found = hit.find((x) => x.route.method === method || x.route.method === "ANY");
     if (!found) {
       throw new RaoError(
         ErrorCode.MethodNotFound,
-        `${method} is not allowed on ${path} (use ${hit.map((x) => x.route.method).join(", ")})`,
+        `${method} is not allowed on ${path} (use ${hit.map((x) => x.route.method).filter((m) => m !== "ANY").join(", ")})`,
       );
     }
     const route = found.route;
@@ -200,6 +233,43 @@ export class LocalApi {
     await route.handler(req, res, found.m.slice(1));
   }
 
+  /** serve the built SPA: index.html + hashed assets, nothing else */
+  private async serveWeb(req: IncomingMessage, res: ServerResponse, path: string): Promise<boolean> {
+    const root = this.opts.webRoot === undefined ? defaultWebRoot() : this.opts.webRoot;
+    if (!root || !existsSync(join(root, "index.html"))) return false;
+    if (path !== "/" && path !== "/index.html" && path !== "/favicon.svg" && !path.startsWith("/assets/")) {
+      return false;
+    }
+    const rel = path === "/" ? "index.html" : path.slice(1);
+    if (rel !== "index.html" && rel !== "favicon.svg" && !/^assets\/[A-Za-z0-9._-]+$/.test(rel)) return false;
+    let data: Buffer;
+    try {
+      data = await readFile(join(root, rel));
+    } catch {
+      return false;
+    }
+    const type = rel.endsWith(".html") ? "text/html; charset=utf-8"
+      : rel.endsWith(".js") ? "text/javascript; charset=utf-8"
+        : rel.endsWith(".css") ? "text/css; charset=utf-8"
+          : rel.endsWith(".svg") ? "image/svg+xml"
+            : rel.endsWith(".png") ? "image/png"
+              : rel.endsWith(".ico") ? "image/x-icon"
+                : "application/octet-stream";
+    const headers: Record<string, string> = {
+      "content-type": type,
+      "content-length": String(data.length),
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+    };
+    if (rel.endsWith(".html")) {
+      headers["content-security-policy"] = "default-src 'self'; frame-ancestors 'none'";
+    }
+    res.writeHead(200, headers);
+    res.end(req.method === "HEAD" ? undefined : data);
+    return true;
+  }
+
   private allowedOrigins(): string[] {
     return this.port === null ? [] : uiOrigins(this.port);
   }
@@ -211,6 +281,15 @@ export class LocalApi {
 
   private ok(res: ServerResponse, data: unknown): void {
     if (!res.headersSent) sendJson(res, 200, { ok: true, data: this.redact(data) });
+    else res.end();
+  }
+
+  /** the one response that carries a freshly minted join bundle (DESIGN-V2
+   *  §6.5: `bundles.create` returns the text only this once). The local UI
+   *  must show it to the administrator; logs and every other response stay
+   *  redacted. */
+  private okRaw(res: ServerResponse, data: unknown): void {
+    if (!res.headersSent) sendJson(res, 200, { ok: true, data });
     else res.end();
   }
 
@@ -302,6 +381,16 @@ export class LocalApi {
   close(): Promise<void> {
     this.closeStreams();
     return this.listener?.close() ?? Promise.resolve();
+  }
+}
+
+/** dist/web next to the compiled core (src/web has no build in tree) */
+function defaultWebRoot(): string | null {
+  try {
+    const dir = resolve(dirname(fileURLToPath(import.meta.url)), "..", "web");
+    return existsSync(join(dir, "index.html")) ? dir : null;
+  } catch {
+    return null;
   }
 }
 

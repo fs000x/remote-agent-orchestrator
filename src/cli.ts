@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { readFileSync, realpathSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { hostname } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
@@ -33,9 +33,14 @@ import { statePaths } from "./core/paths.js";
 import { writeFileAtomic } from "./core/jsonfile.js";
 import { runStdioBridge } from "./mcp/bridge.js";
 import {
-  RegistryServer, initServerData, loadServerConfig, serverPaths,
+  RegistryServer, defaultServerConfig, initServerData, loadServerConfig, parseServerConfig, serverPaths,
   type ServerPaths,
 } from "./registry/server.js";
+import {
+  defaultServerConfigPath, defaultServerDataDir, installService, serviceControl, uninstallService,
+  type ServiceReport, type ServiceRole,
+} from "./service/installers.js";
+import { runDoctorReport } from "./core/doctor.js";
 import { RAO_VERSION } from "./version.js";
 import { Command } from "commander";
 
@@ -134,7 +139,33 @@ function cmdUninstall(agents: string): number {
 }
 
 /* ------------------------------------------------------------------ *
- * doctor (the platform checks arrive with the installers in P3)
+ * ui (open the local UI with the token in the URL fragment, §10.2)
+ * ------------------------------------------------------------------ */
+async function cmdUi(noOpen: boolean): Promise<number> {
+  const ensured = await ensureCore({ cliEntry: selfCliEntry() });
+  if (!ensured.core) {
+    process.stderr.write(`[rao] ${ensured.error}\n`);
+    return 1;
+  }
+  const creds = loadCredentials();
+  const url = `http://127.0.0.1:${ensured.core.local}/#token=${creds.apiToken}`;
+  process.stdout.write(`rao UI: ${url}\n`);
+  if (!noOpen) {
+    try {
+      if (process.platform === "win32") {
+        spawn("cmd", ["/c", "start", "", url], { stdio: "ignore", detached: true, windowsHide: true }).unref();
+      } else if (process.platform === "darwin") {
+        spawn("open", [url], { stdio: "ignore", detached: true }).unref();
+      } else {
+        spawn("xdg-open", [url], { stdio: "ignore", detached: true }).unref();
+      }
+    } catch { /* the URL is printed above */ }
+  }
+  return 0;
+}
+
+/* ------------------------------------------------------------------ *
+ * doctor (DESIGN-V2 §13.7)
  * ------------------------------------------------------------------ */
 async function cmdDoctor(): Promise<number> {
   process.stdout.write("=== 本地 Agent ===\n");
@@ -143,25 +174,34 @@ async function cmdDoctor(): Promise<number> {
       `  ${d.name.padEnd(8)} installed=${d.installed} injected=${d.injected ? "yes" : "no"}\n`,
     );
   }
-  const core = await findCore();
-  if (!core) {
-    process.stdout.write("=== rao core ===\n  not running\n");
-    return 0;
+  const report = await runDoctorReport();
+  process.stdout.write("=== rao ===\n");
+  for (const c of report.checks) {
+    const mark = c.level === "fail" ? "FAIL" : c.level === "warn" ? "warn" : "ok  ";
+    process.stdout.write(`  [${mark}] ${c.name}: ${c.detail}\n`);
+    if (c.hint) process.stdout.write(`         -> ${c.hint}\n`);
   }
-  const node = await apiFetch(core, "/api/node").then((r) => r.json() as Promise<{ data?: Record<string, unknown> }>).catch(() => null);
-  const server = (node?.data?.server ?? {}) as { url?: string | null; fingerprint?: string | null; link?: { state?: string; lastError?: string } | null };
-  process.stdout.write(
-    `=== rao core ===\n  version ${core.version} pid ${core.pid ?? "?"} ${core.draining ? "[draining]" : ""}\n` +
-    `  node ${String(node?.data?.nodeId ?? "?")} roles=[${((node?.data?.roles as string[] | undefined) ?? []).join(",")}]\n` +
-    `  server ${server.url ?? "not joined"} fp=${server.fingerprint ?? "-"}` +
-    `${server.link ? ` link=${server.link.state}${server.link.lastError ? ` (${server.link.lastError})` : ""}` : ""}\n`);
-  return 0;
+  return report.failed > 0 ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ *
  * core lifecycle: start / stop / restart / status
  * ------------------------------------------------------------------ */
-async function cmdStart(): Promise<number> {
+async function serviceRoleAction(
+  role: ServiceRole, action: "start" | "stop" | "restart" | "status",
+): Promise<number> {
+  const r = await serviceControl(role, action);
+  if (action === "status") {
+    process.stdout.write(r.out ? (r.out.endsWith("\n") ? r.out : `${r.out}\n`) : (r.ok ? "active\n" : `${r.err}\n`));
+  } else {
+    process.stdout.write(`service ${role}: ${action} ${r.ok ? "ok" : "FAILED"}\n`);
+    if (!r.ok) process.stderr.write(`[rao] ${(r.err || r.out).trim()}\n`);
+  }
+  return r.ok ? 0 : 1;
+}
+
+async function cmdStart(opts: { role?: string } = {}): Promise<number> {
+  if (opts.role === "server") return serviceRoleAction("server", "start");
   const existing = await findCore();
   if (existing) {
     process.stdout.write(
@@ -176,10 +216,21 @@ async function cmdStart(): Promise<number> {
     return 1;
   }
   if (cfg.core.managedBy === "service") {
-    process.stderr.write(
-      "[rao] rao core is managed by the system service on this machine (core.managedBy=service); " +
-      "start it through the service manager\n");
-    return 1;
+    const r = await serviceControl("node", "start");
+    if (!r.ok) {
+      process.stderr.write(`[rao] service start failed: ${(r.err || r.out).trim()}\n(if the core is unhealthy use the platform's service manager / logs)\n`);
+      return 1;
+    }
+    const core = await waitCore(10_000);
+    if (!core) {
+      process.stderr.write("[rao] the service was asked to start; the core is not answering yet\n");
+      return 1;
+    }
+    process.stdout.write(
+      `rao core ${core.version} started by the service (pid ${core.pid ?? "?"})\n` +
+      `  local API  http://127.0.0.1:${core.local}\n` +
+      `  MCP        http://127.0.0.1:${core.mcp}/mcp\n`);
+    return 0;
   }
   const child = spawn(process.execPath, [selfCliEntry(), "core", "--quiet"], {
     detached: true,
@@ -201,7 +252,8 @@ async function cmdStart(): Promise<number> {
   return 0;
 }
 
-async function cmdStop(): Promise<number> {
+async function cmdStop(opts: { role?: string } = {}): Promise<number> {
+  if (opts.role === "server") return serviceRoleAction("server", "stop");
   const core = await findCore();
   if (!core) {
     process.stdout.write("rao core is not running\n");
@@ -220,7 +272,8 @@ async function cmdStop(): Promise<number> {
   return 0;
 }
 
-async function cmdRestart(): Promise<number> {
+async function cmdRestart(opts: { role?: string } = {}): Promise<number> {
+  if (opts.role === "server") return serviceRoleAction("server", "restart");
   const core = await findCore();
   if (core) {
     const r = await stopCore(core);
@@ -229,13 +282,20 @@ async function cmdRestart(): Promise<number> {
       return 1;
     }
   }
-  return cmdStart();
+  return cmdStart({});
 }
 
-async function cmdStatus(): Promise<number> {
+async function cmdStatus(opts: { role?: string } = {}): Promise<number> {
+  if (opts.role === "server") return serviceRoleAction("server", "status");
   const core = await findCore();
   if (!core) {
     process.stdout.write("rao core is not running\n");
+    try {
+      if ((await loadConfig()).core.managedBy === "service") {
+        const r = await serviceControl("node", "status");
+        process.stdout.write(`service: ${r.ok ? "active" : "inactive/inactive or not installed"}\n`);
+      }
+    } catch { /* no config */ }
     return 1;
   }
   versionGate(core, false);
@@ -388,13 +448,139 @@ async function cmdJoin(bundleText: string, yes: boolean): Promise<number> {
 /* ------------------------------------------------------------------ *
  * server (standalone, DESIGN-V2 §14)
  * ------------------------------------------------------------------ */
-function serverDataDir(opts: { dataDir?: string; config?: string }): string {
+function serverDataDir(opts: { dataDir?: string; config?: string; home?: string }): string {
+  if (opts.home) return opts.home;
   if (opts.dataDir) return opts.dataDir;
   if (opts.config) return dirname(opts.config);
   return serverPaths().dir;
 }
 
-async function cmdServerRun(opts: { config?: string; dataDir?: string; port?: number }): Promise<number> {
+/* ------------------------------------------------------------------ *
+ * service install / uninstall (DESIGN-V2 §13)
+ * ------------------------------------------------------------------ */
+function printServiceReport(r: ServiceReport, dryRun: boolean): void {
+  process.stdout.write(`rao service ${r.role} on ${r.platform}${dryRun ? " (dry run)" : ""}: ${r.ok ? "ok" : "FAILED"}\n`);
+  for (const a of r.artifacts) {
+    process.stdout.write(`  file: ${a.path}${dryRun ? ` (${a.content.length} bytes)` : ""}\n`);
+  }
+  for (const a of r.actions) process.stdout.write(`  run:  ${a}\n`);
+  for (const n of r.notes) process.stdout.write(`  note: ${n}\n`);
+  if (r.error) process.stdout.write(`  error: ${r.error}\n`);
+  if (dryRun && r.artifacts.length) {
+    process.stdout.write(`\n--- ${r.artifacts[0]!.path} ---\n${r.artifacts[0]!.content}\n`);
+  }
+}
+
+async function cmdServiceInstall(opts: {
+  role?: string; at?: string; account?: string; dataDir?: string; config?: string;
+  home?: string; dryRun?: boolean; taskName?: string;
+}): Promise<number> {
+  const role: ServiceRole = opts.role === "server" ? "server" : "node";
+  const user = process.env.USER ?? process.env.USERNAME ?? "";
+  // --home points this CLI at the node's state directory too (config and
+  // the env snapshot live there), not only the unit's ExecStart
+  if (opts.home && role === "node") process.env.RAO_STATE_DIR = resolve(opts.home);
+  const stateDir = opts.home ?? statePaths().root;
+  const cliPath = selfCliEntry();
+  if (role === "node") {
+    let cfg;
+    try {
+      cfg = await loadConfig();
+    } catch (err) {
+      process.stderr.write(`[rao] ${String((err as Error)?.message ?? err)}
+`);
+      return 1;
+    }
+    // the installer runs in the user's shell: capture PATH (+PATHEXT) for
+    // services that start without a profile environment (§13.5)
+    const handover: { PATH: string; PATHEXT?: string } = { PATH: process.env.PATH ?? "" };
+    if (process.env.PATHEXT) handover.PATHEXT = process.env.PATHEXT;
+    if (handover.PATH && !opts.dryRun) await saveEnvSnapshot(handover, statePaths().env);
+    const existing = await findCore();
+    if (existing && !opts.dryRun) {
+      process.stdout.write("stopping the running core before handing it to the service manager\n");
+      const r = await stopCore(existing);
+      if (!r.ok) {
+        process.stderr.write(`[rao] ${r.error}\n`);
+        return 1;
+      }
+    }
+    if (!opts.dryRun) {
+      cfg.core.managedBy = "service";
+      await saveConfig(cfg);
+    }
+    const report = await installService({
+      role: "node", platform: process.platform, stateDir, cliPath,
+      user, at: opts.at === "startup" ? "startup" : "logon", account: opts.account,
+      dryRun: opts.dryRun === true, isRoot: typeof process.getuid === "function" && process.getuid() === 0,
+      ...(opts.taskName ? { taskName: opts.taskName } : {}),
+    });
+    printServiceReport(report, opts.dryRun === true);
+    if (!report.ok) return 1;
+    if (!opts.dryRun && role === "node") {
+      const core = await waitCore(5000);
+      if (core) process.stdout.write(`rao core ${core.version} is running under the service manager (pid ${core.pid ?? "?"})\n`);
+      else process.stdout.write("service installed; the core did not answer yet (check `rao doctor` or the service status)\n");
+    }
+    return 0;
+  }
+  // server role: system-level service on the server's data/config
+  const platform = process.platform;
+  const dataDir = opts.dataDir ?? opts.home ?? defaultServerDataDir(platform);
+  const configPath = opts.config ?? defaultServerConfigPath(platform);
+  if (!opts.dryRun) {
+    try {
+      const fs = await import("node:fs");
+      fs.mkdirSync(dirname(configPath), { recursive: true });
+      if (!fs.existsSync(configPath)) {
+        fs.writeFileSync(configPath, `${JSON.stringify(defaultServerConfig(), null, 2)}\n`, { mode: 0o600 });
+      }
+      parseServerConfig(JSON.parse(fs.readFileSync(configPath, "utf8")), configPath);
+      fs.mkdirSync(dataDir, { recursive: true });
+    } catch (err) {
+      process.stderr.write(`[rao] cannot prepare ${configPath}: ${String((err as Error)?.message ?? err)}\n`);
+      return 1;
+    }
+  }
+  const report = await installService({
+    role: "server", platform, stateDir, dataDir, serverConfig: configPath,
+    user: opts.account ?? "rao", account: opts.account,
+    at: opts.at === "logon" ? "logon" : "startup",
+    dryRun: opts.dryRun === true,
+    isRoot: typeof process.getuid === "function" && process.getuid() === 0,
+  });
+  printServiceReport(report, opts.dryRun === true);
+  return report.ok ? 0 : 1;
+}
+
+async function cmdServiceUninstall(opts: { role?: string; dataDir?: string; home?: string; dryRun?: boolean; taskName?: string }): Promise<number> {
+  const role: ServiceRole = opts.role === "server" ? "server" : "node";
+  if (opts.home && role === "node") process.env.RAO_STATE_DIR = resolve(opts.home);
+  const user = process.env.USER ?? process.env.USERNAME ?? "";
+  // a managed core is drained through its own API first: ending a scheduled
+  // task kills the launcher, not cleanly the node process it started
+  if (role === "node" && !opts.dryRun) {
+    const core = await findCore();
+    if (core) await stopCore(core);
+  }
+  const report = await uninstallService({
+    role, platform: process.platform, stateDir: opts.home ?? statePaths().root,
+    dataDir: opts.dataDir, cliPath: selfCliEntry(), user, dryRun: opts.dryRun === true,
+    isRoot: typeof process.getuid === "function" && process.getuid() === 0,
+    ...(opts.taskName ? { taskName: opts.taskName } : {}),
+  });
+  printServiceReport(report, opts.dryRun === true);
+  if (role === "node" && !opts.dryRun) {
+    try {
+      const cfg = await loadConfig();
+      cfg.core.managedBy = "none";
+      await saveConfig(cfg);
+    } catch { /* config unreadable: nothing to flip */ }
+  }
+  return report.ok ? 0 : 1;
+}
+
+async function cmdServerRun(opts: { config?: string; dataDir?: string; home?: string; port?: number }): Promise<number> {
   const dataDir = serverDataDir(opts);
   const paths = serverPaths(dataDir);
   const configPath = opts.config ?? paths.config;
@@ -494,7 +680,7 @@ async function cmdServerInit(opts: {
 
 /** one admin frame over the loopback local-admin connection (§14.2) */
 function serverAdminCall(
-  opts: { dataDir?: string; config?: string },
+  opts: { dataDir?: string; config?: string; home?: string },
   op: string,
   params: Record<string, unknown> = {},
 ): Promise<{ ok: boolean; data?: unknown; error?: { code?: string; message?: string } }> {
@@ -552,7 +738,7 @@ function serverAdminCall(
   });
 }
 
-async function cmdServerStatus(opts: { dataDir?: string; config?: string }): Promise<number> {
+async function cmdServerStatus(opts: { dataDir?: string; config?: string; home?: string }): Promise<number> {
   const r = await serverAdminCall(opts, "overview");
   if (!r.ok || !r.data) {
     process.stderr.write(`[rao] ${r.error?.message ?? "server status failed"}\n`);
@@ -562,7 +748,7 @@ async function cmdServerStatus(opts: { dataDir?: string; config?: string }): Pro
   return 0;
 }
 
-async function cmdServerNodes(opts: { dataDir?: string; config?: string }): Promise<number> {
+async function cmdServerNodes(opts: { dataDir?: string; config?: string; home?: string }): Promise<number> {
   const r = await serverAdminCall(opts, "nodes.list");
   if (!r.ok) {
     process.stderr.write(`[rao] ${r.error?.message ?? "server nodes failed"}\n`);
@@ -600,7 +786,7 @@ async function cmdServerBundle(opts: {
   return 0;
 }
 
-async function cmdServerRevoke(opts: { dataDir?: string; config?: string }, nodeId: string): Promise<number> {
+async function cmdServerRevoke(opts: { dataDir?: string; config?: string; home?: string }, nodeId: string): Promise<number> {
   const r = await serverAdminCall(opts, "nodes.revoke", { nodeId });
   if (!r.ok) {
     process.stderr.write(`[rao] ${r.error?.message ?? "revoke failed"}\n`);
@@ -613,7 +799,7 @@ async function cmdServerRevoke(opts: { dataDir?: string; config?: string }, node
 }
 
 async function cmdServerAdminReset(
-  opts: { dataDir?: string; config?: string }, nodeId: string,
+  opts: { dataDir?: string; config?: string; home?: string }, nodeId: string,
 ): Promise<number> {
   // revoke the old identity (if it is known), then mint a new admin bundle
   await serverAdminCall(opts, "nodes.revoke", { nodeId });
@@ -630,7 +816,7 @@ async function cmdServerAdminReset(
   return 0;
 }
 
-async function cmdServerAudit(opts: { dataDir?: string; config?: string }, n: number): Promise<number> {
+async function cmdServerAudit(opts: { dataDir?: string; config?: string; home?: string }, n: number): Promise<number> {
   const r = await serverAdminCall(opts, "audit.tail", { n });
   if (!r.ok) {
     process.stderr.write(`[rao] ${r.error?.message ?? "audit tail failed"}\n`);
@@ -809,36 +995,79 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     .command("core")
     .description("启动 rao core：每台机器一个的常驻进程（本地 API、MCP、节点链路、goal 与回执）")
     .option("--quiet", "除错误外不输出（服务管理器托管时用）", false)
-    .action(async (opts: { quiet: boolean }) => {
+    .option("--home <dir>", "状态目录（覆盖 ~/.rao 与 RAO_STATE_DIR）")
+    .action(async (opts: { quiet: boolean; home?: string }) => {
+      if (opts.home) process.env.RAO_STATE_DIR = resolve(opts.home);
       process.exitCode = await runCore({ quiet: opts.quiet });
     });
 
   program
     .command("start")
-    .description("后台启动 rao core 并等它就绪")
-    .action(async () => {
-      process.exitCode = await cmdStart();
+    .description("后台启动 rao core 并等它就绪（--role server 时启动 server 服务）")
+    .option("--role <role>", "node | server", "node")
+    .action(async (opts: { role: string }) => {
+      process.exitCode = await cmdStart(opts);
     });
 
   program
     .command("stop")
-    .description("停止 rao core（drain：等进行中的 goal 结束，超时后取消并回收）")
-    .action(async () => {
-      process.exitCode = await cmdStop();
+    .description("停止 rao core（drain：等进行中的 goal 结束，超时后取消并回收）；--role server 停止 server 服务")
+    .option("--role <role>", "node | server", "node")
+    .action(async (opts: { role: string }) => {
+      process.exitCode = await cmdStop(opts);
     });
 
   program
     .command("restart")
-    .description("重启 rao core（drain 旧进程，再以当前 CLI 的版本启动）")
-    .action(async () => {
-      process.exitCode = await cmdRestart();
+    .description("重启 rao core（drain 旧进程，再以当前 CLI 的版本启动）；--role server 重启 server 服务")
+    .option("--role <role>", "node | server", "node")
+    .action(async (opts: { role: string }) => {
+      process.exitCode = await cmdRestart(opts);
     });
 
   program
     .command("status")
-    .description("显示 rao core 的运行状态")
-    .action(async () => {
-      process.exitCode = await cmdStatus();
+    .description("显示 rao core 的运行状态；--role server 显示 server 服务状态")
+    .option("--role <role>", "node | server", "node")
+    .action(async (opts: { role: string }) => {
+      process.exitCode = await cmdStatus(opts);
+    });
+
+  const svc = program
+    .command("service")
+    .description("常驻服务：安装/卸载 systemd 用户单元、launchd plist 或任务计划（DESIGN-V2 §13）");
+  svc
+    .command("install")
+    .description("安装并启动服务；节点角色同时写入工具环境快照并设 managedBy=service")
+    .option("--role <role>", "node | server", "node")
+    .option("--at <when>", "logon | startup（Windows 任务触发器）")
+    .option("--account <name>", "运行账户（server：系统用户 / Windows 任务账户）")
+    .option("--data-dir <dir>", "server 数据目录")
+    .option("--config <path>", "server.json 路径")
+    .option("--home <dir>", "节点状态目录（默认 ~/.rao）")
+    .option("--task-name <name>", "Windows 任务计划名（默认 rao-core / rao-server）")
+    .option("--dry-run", "只打印生成的文件与要执行的命令，不改动系统", false)
+    .action(async (opts) => {
+      process.exitCode = await cmdServiceInstall(opts);
+    });
+  svc
+    .command("uninstall")
+    .description("停止并移除服务（数据目录保留）")
+    .option("--role <role>", "node | server", "node")
+    .option("--data-dir <dir>", "server 数据目录")
+    .option("--home <dir>", "节点状态目录")
+    .option("--task-name <name>", "Windows 任务计划名")
+    .option("--dry-run", "只打印将执行的动作", false)
+    .action(async (opts) => {
+      process.exitCode = await cmdServiceUninstall(opts);
+    });
+
+  program
+    .command("ui")
+    .description("打开本地 UI（http://127.0.0.1:<port>/#token=…，fragment 不进 HTTP 请求与日志）")
+    .option("--no-open", "只打印地址，不启动浏览器", false)
+    .action(async (opts: { open?: boolean; noOpen?: boolean }) => {
+      process.exitCode = await cmdUi(opts.noOpen === true || opts.open === false);
     });
 
   const token = program
@@ -873,8 +1102,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         process.stdout.write(formatMigrateReport(report));
         process.exitCode = 0;
       } catch (err) {
-        process.stderr.write(`[rao] migrate failed: ${String((err as Error)?.message ?? err)}
-`);
+        process.stderr.write(`[rao] migrate failed: ${String((err as Error)?.message ?? err)}\n`);
         process.exitCode = 1;
       }
     });
@@ -893,12 +1121,14 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     .description("独立 server：节点接入 / 路由 / 管理（rao server init|status|nodes|bundle|revoke|admin-reset|audit）");
   const srvDirOpt = (c: Command): Command =>
     c.option("--data-dir <dir>", "server 数据目录（默认 ~/.rao/server）")
-      .option("--config <path>", "server.json 路径（默认 <data-dir>/server.json）");
+      .option("--config <path>", "server.json 路径（默认 <data-dir>/server.json）")
+      .option("--home <dir>", "同 --data-dir（服务单元里的 --home）");
   serverCmd
     .option("--data-dir <dir>", "server 数据目录（默认 ~/.rao/server）")
     .option("--config <path>", "server.json 路径（默认 <data-dir>/server.json）")
+    .option("--home <dir>", "同 --data-dir（服务单元里的 --home）")
     .option("--port <n>", "覆盖监听端口", parseNum)
-    .action(async (opts: { dataDir?: string; config?: string; port?: number }) => {
+    .action(async (opts: { dataDir?: string; config?: string; home?: string; port?: number }) => {
       process.exitCode = await cmdServerRun(opts);
     });
   // commander gives an option defined on the parent priority over the same
@@ -951,7 +1181,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     .option("--port <n>", "节点链接监听端口", parseNum)
     .option("--data-dir <dir>", "server 数据目录（默认 ~/.rao/server）")
     .option("--config <path>", "server.json 路径")
-    .action(async (opts: { port?: number; dataDir?: string; config?: string }) => {
+    .option("--home <dir>", "同 --data-dir")
+    .action(async (opts: { port?: number; dataDir?: string; config?: string; home?: string }) => {
       process.exitCode = await cmdServerRun(opts);
     });
 

@@ -27,6 +27,7 @@ const HealthSchema = z.object({
   pid: z.number().optional(),
   draining: z.boolean().optional(),
   ports: z.object({ local: z.number().nullable(), mcp: z.number().nullable() }).optional(),
+  link: z.unknown().optional(),
 });
 export type HealthInfo = z.infer<typeof HealthSchema>;
 
