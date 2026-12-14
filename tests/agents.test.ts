@@ -12,9 +12,6 @@ import {
   detectAgents, getAgentDef, injectAgent, isInjected, mcpEntry,
   uninstallAgent,
 } from "../src/agents.js";
-import {
-  cmdDevicesAdd, cmdDevicesList, cmdDevicesRemove,
-} from "../src/cli.js";
 
 let dir: string;
 let savedEnv: {
@@ -146,37 +143,6 @@ describe("agents: detection", () => {
     const codex = detectAgents().find((a) => a.name === "codex")!;
     expect(codex.injected).toBe(false);
     expect(codex.note).toContain("planned");
-  });
-});
-
-describe("cli: devices add/list/remove", () => {
-  it("add writes credentials, replaces by id, remove deletes", async () => {
-    const cfg = join(dir, "devices.json");
-    await cmdDevicesAdd({
-      id: "box1", host: "192.0.2.10", port: "22", user: "tester",
-      password: "test-password", workspace: "/home/tester/ws", configPath: cfg,
-    });
-    const saved = JSON.parse(await readFile(cfg, "utf8"));
-    expect(saved.devices).toHaveLength(1);
-    expect(saved.devices[0]).toMatchObject({
-      id: "box1", host: "192.0.2.10", user: "tester",
-      auth: { type: "password", password: "test-password" },
-    });
-
-    await cmdDevicesAdd({
-      id: "box1", host: "192.0.2.11", port: "2222", user: "u2",
-      password: "pw2", workspace: "", configPath: cfg,
-    });
-    const saved2 = JSON.parse(await readFile(cfg, "utf8"));
-    expect(saved2.devices).toHaveLength(1);
-    expect(saved2.devices[0].host).toBe("192.0.2.11");
-
-    // list against TEST-NET (probe fails fast); only the exit code matters
-    expect(await cmdDevicesList(cfg)).toBe(0);
-
-    await cmdDevicesRemove("box1", cfg);
-    const saved3 = JSON.parse(await readFile(cfg, "utf8"));
-    expect(saved3.devices).toHaveLength(0);
   });
 });
 

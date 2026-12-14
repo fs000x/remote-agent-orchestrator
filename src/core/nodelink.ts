@@ -1,33 +1,40 @@
 /**
- * NodeLink — the node's one outbound link to the rao server, in the core.
+ * NodeLink — the node's one outbound link to the rao server (rao-link/2,
+ * DESIGN-V2 §6). Every node type uses it: one node identity, one link.
  *
- * One link implementation for every node type: a machine has one node identity
- * and one link. It is the v1 RegistryClient moved under core/ and given
- * status()/state events for the local API. (The v1 SSH daemon still runs its
- * own link loop in src/runtime/rda_daemon.mjs — the runtime is zero-dep and
- * cannot import TypeScript; the two must behave the same. It goes away with
- * the SSH transport in P2, when the executor moves into the core.)
+ * Register (v2):
+ *   → register {link:2, nodeId, sec:"noise-ik-v2", e, s, pl}
+ *       pl (encrypted) = {roles, caps, enroll?: {token}}
+ *   ← {type:"registered", e, pl}
+ *       pl (encrypted) = {nodeId, roles, serverVersion, session}
+ *   → confirm {session}                       (first encrypted frame)
+ *   ← ready                                   (now online; old link replaced)
  *
- * Field lessons carried over unchanged (AGENTS.md §4.4): connect() without an
- * idle timeout, a one-shot connect guard, setNoDelay after connect, kernel
- * keepalive. A link is never closed for being quiet.
+ * The prologue binds nodeId (`rao-node-link|v2|<nodeId>`). The first
+ * registration is the one exception to "initiator key == registered key":
+ * its trust comes from the bundle token in the encrypted payload. After
+ * that the key must match the registered one, or IDENTITY_MISMATCH.
  *
- * Liveness (DESIGN-V2 §6.3): kernel keepalive, an application ping right after
- * registration and then every 15 s with a 45 s pong deadline, redial with
- * backoff, a self-heal hook after repeated failed connects, and a redial long
- * before the 32-bit frame counter can wrap.
+ * Liveness (§6.3, AGENTS.md §4.4): connect() without an idle timeout, a
+ * one-shot connect guard, setNoDelay after connect, kernel keepalive; an
+ * application ping right after registration and every 15 s with a 45 s pong
+ * deadline; redial with 0.5 s → 30 s backoff and jitter; a self-heal hook
+ * after repeated failed connects; a redial long before the 32-bit frame
+ * counter can wrap. A quiet link that answers pings is never closed.
  *
- * Wire: the v1 registry wire (`noise-ik-v1` register). rao-link/2 changes the
- * registration inside this class; everything above dispatchInbound stays.
+ * A link told `replaced` (another connection with the same nodeId) stays
+ * away for 10 minutes instead of kicking the other one back; `revoked`
+ * ends it for good.
  */
 import { connect, type Socket } from "node:net";
 import { createInterface } from "node:readline";
 import { EventEmitter } from "node:events";
-import { ErrorCode, LIMITS, RaoError } from "../protocol.js";
-import type { GoalChannel } from "../orchestrator.js";
+import { ErrorCode, LIMITS, RaoError, LINK_VERSION } from "../protocol.js";
+import type { GoalChannel, Transport } from "../orchestrator.js";
 import type { RaoEvent } from "../protocol.js";
 import type { DeviceRecord } from "../devices.js";
 import { initiatorHandshake } from "../runtime/noise.mjs";
+import { RAO_VERSION } from "../version.js";
 
 export interface RegistryNodeInfo {
   nodeId: string;
@@ -37,8 +44,27 @@ export interface RegistryNodeInfo {
   capabilities: Record<string, unknown>;
 }
 
-/** a node of the server's directory as the device registry knows devices
- *  (merged into the directory by whoever holds the link) */
+export type LinkState = "offline" | "connecting" | "registered" | "live" | "conflict";
+
+export interface LinkStatus {
+  state: LinkState;
+  endpoint: string | null;
+  nodeId: string | null;
+  roles: string[];
+  /** 0 = no pong yet on this connection */
+  lastPongMs: number;
+  /** registrations that succeeded since start() */
+  connects: number;
+  consecutiveConnectFails: number;
+  lastError: string;
+  /** the server told us another connection took this nodeId over */
+  conflict: boolean;
+  /** the server revoked this node */
+  revoked: boolean;
+  serverVersion: string | null;
+}
+
+/** a node of the server's directory as the device directory knows devices */
 export function registryNodeToRecord(info: RegistryNodeInfo): DeviceRecord {
   const caps = (info.capabilities ?? {}) as Record<string, unknown>;
   const roles = info.roles ?? [];
@@ -61,19 +87,9 @@ export function registryNodeToRecord(info: RegistryNodeInfo): DeviceRecord {
   };
 }
 
-export type LinkState = "offline" | "connecting" | "registered" | "live";
-
-export interface LinkStatus {
-  state: LinkState;
-  endpoint: string | null;
-  nodeId: string | null;
-  roles: string[];
-  /** 0 = no pong yet on this connection */
-  lastPongMs: number;
-  /** registrations that succeeded since start() */
-  connects: number;
-  consecutiveConnectFails: number;
-  lastError: string;
+interface LinkSession {
+  send(plaintext: unknown): Record<string, unknown>;
+  recv(frame: Record<string, unknown>): Buffer;
 }
 
 interface RouteAck {
@@ -84,6 +100,11 @@ interface RouteAck {
   code?: string;
   goalId?: string;
   target?: string;
+}
+
+/** what the executor inside the core receives from the server */
+export interface ExecutorSink {
+  handleFrame(msg: Record<string, unknown>): void;
 }
 
 /** one goal's view over the node↔server link (orchestrator-facing) */
@@ -97,6 +118,9 @@ export class RegistryChannel implements GoalChannel {
   supports_resume = true;
   /** goal_accepted / attached / snapshots recorded for tests/debug */
   inbox: Array<Record<string, unknown>> = [];
+  /** the executor node this goal was routed to (set on route-ack) */
+  targetId: string | null = null;
+  status: string | null = null;
 
   private waiters: Array<{
     since: number;
@@ -129,12 +153,7 @@ export class RegistryChannel implements GoalChannel {
     }
   }
 
-  status: string | null = null;
-
-  async waitEvent(
-    since: number,
-    timeoutMs: number,
-  ): Promise<[RaoEvent | null, number]> {
+  async waitEvent(since: number, timeoutMs: number): Promise<[RaoEvent | null, number]> {
     if (this.events.length > since) {
       return [this.events[since]!, since + 1];
     }
@@ -153,12 +172,9 @@ export class RegistryChannel implements GoalChannel {
   }
 
   async writeLine(obj: Record<string, unknown>): Promise<boolean> {
-    // steer/inject through the server (control-plane; waits for receipt)
+    // steer/inject through the server (control plane; waits for receipt)
     return this.client.routeSteer(this.targetId ?? "", this.goalId, obj);
   }
-
-  /** the executor node this goal was routed to (set on route-ack) */
-  targetId: string | null = null;
 
   alive(): boolean {
     return !this.closed && this.exit_code === null && this.client.linkAlive();
@@ -192,96 +208,108 @@ export class RegistryChannel implements GoalChannel {
 }
 
 export interface NodeLinkOptions {
-  endpoint: string;           // "host:port"
+  endpoint: string; // "host:port"
   nodeId: string;
-  /** v1 wire: the enrollment token shown at registration */
-  token: string;
-  /** paired identity; required for the initiate role */
+  /** the node's static identity (core/credentials.json) and the pinned
+   *  server public key (from the join bundle) */
   noiseKey?: {
-    priv: string; pub: string; masterPub: string;
-    roles?: string[];
+    priv: string; pub: string; serverPub: string; roles?: string[];
   } | null;
+  /** one-time bundle token, sent (encrypted) until the first successful
+   *  registration; onEnrolled runs then so the caller can discard it */
+  enrollToken?: string | null;
+  onEnrolled?: () => void;
+  /** what this node tells the directory about itself */
+  caps?: Record<string, unknown>;
+  /** receives `goal`, `inject`, `status`, `attach` frames (executor role) */
+  executor?: ExecutorSink | null;
   /** link liveness: ping every heartbeatMs; a link with no pong for
-   *  pongTimeoutMs is dropped and redialed. NOT an idle timeout — a quiet
-   *  link that answers pings is never closed (AGENTS.md §4.4). */
+   *  pongTimeoutMs is dropped and redialed. NOT an idle timeout. */
   heartbeatMs?: number;
   pongTimeoutMs?: number;
-  /** called once each time `selfHealFails` consecutive connects fail. The
-   *  core probes the server from a child process and, when a service manages
-   *  it, exits 75 so the service manager starts a fresh process. */
+  /** called once each time `selfHealFails` consecutive connects fail */
   onUnreachable?: () => Promise<void>;
   selfHealFails?: number;
   /** redial before the encrypted-frame counter reaches this (test seam) */
   sendCounterMax?: number;
+  /** redial backoff (§6.3: 0.5 s base, 30 s cap, 0.5–1.0 jitter) */
+  backoffBaseMs?: number;
+  backoffCapMs?: number;
+  replacedBackoffMs?: number;
+  /** test seams */
+  now?: () => number;
+  jitter?: () => number;
 }
 
 export class NodeLink {
   readonly nodeId: string;
   readonly endpoint: string;
-  readonly token: string;
   private sock: Socket | null = null;
-  /** registered on this connection */
-  private registered = false;
-  /** the server answered on this connection (first pong) */
   private live = false;
   private stopped = false;
-  private session: {
-    send(plaintext: unknown): Record<string, unknown>;
-    recv(frame: Record<string, unknown>): Buffer;
-  } | null = null;
+  private session: LinkSession | null = null;
+  private sessionId: string | null = null;
+  private serverVersion: string | null = null;
   private readonly channels = new Map<string, RegistryChannel>();
-  private readonly routeAckWaiters = new Map<
-    string, (ack: RouteAck) => void
-  >();
-  private readonly receiptWaiters = new Map<
-    string, (receipt: Record<string, unknown>) => void
-  >();
-  private readonly listWaiters = new Map<
-    string, (nodes: RegistryNodeInfo[]) => void
-  >();
-  private backoffMs = 500;
+  private readonly routeAckWaiters = new Map<string, (ack: RouteAck) => void>();
+  private readonly receiptWaiters = new Map<string, (receipt: Record<string, unknown>) => void>();
+  private readonly listWaiters = new Map<string, (nodes: RegistryNodeInfo[] | null) => void>();
+  private backoffMs: number;
   private noiseKey: {
-    priv: string; pub: string; masterPub: string;
+    priv: string; pub: string; serverPub: string;
   } | null;
+  private enrollToken: string | null;
+  readonly caps: Record<string, unknown>;
+  private readonly executor: ExecutorSink | null;
+  private readonly onEnrolled: (() => void) | undefined;
   private readonly heartbeatMs: number;
   private readonly pongTimeoutMs: number;
-  /** last pong received on the current link (reset on every reconnect) */
   private lastPongMs = 0;
   private readonly events = new EventEmitter();
   private state: LinkState = "offline";
   private connects = 0;
   private consecutiveConnectFails = 0;
   private lastError = "";
-  /** encrypted frames sent since this connection's handshake */
   private sentFrames = 0;
   private readonly sendCounterMax: number;
-  /** ends the current connection attempt (set per attempt) */
   private dropLink: ((why: string) => void) | null = null;
   private readonly onUnreachable: (() => Promise<void>) | undefined;
   private readonly selfHealFails: number;
+  private readonly backoffBaseMs: number;
+  private readonly backoffCapMs: number;
+  private readonly replacedBackoffMs: number;
+  private readonly now: () => number;
+  private readonly jitter: () => number;
+  private conflict = false;
+  private revoked = false;
+  private conflictUntil = 0;
+  readonly roles: string[];
 
   constructor(opts: NodeLinkOptions) {
     this.endpoint = opts.endpoint;
     this.nodeId = opts.nodeId;
-    this.token = opts.token;
     this.noiseKey = opts.noiseKey ?? null;
-    // 最小权限默认：角色以配对登记为准（服务端权威）；缺 roles 时
-    // 不能默认索要 initiate
+    this.enrollToken = opts.enrollToken ?? null;
+    this.onEnrolled = opts.onEnrolled;
+    this.caps = opts.caps ?? {};
+    this.executor = opts.executor ?? null;
     this.roles = (opts.noiseKey?.roles as string[] | undefined) ?? ["execute"];
     this.heartbeatMs = opts.heartbeatMs ?? LIMITS.linkHeartbeatMs;
     this.pongTimeoutMs = opts.pongTimeoutMs ?? LIMITS.linkPongTimeoutMs;
     this.onUnreachable = opts.onUnreachable;
     this.selfHealFails = opts.selfHealFails ?? LIMITS.linkSelfHealFails;
     this.sendCounterMax = opts.sendCounterMax ?? LIMITS.linkSendCounterMax;
+    this.backoffBaseMs = opts.backoffBaseMs ?? LIMITS.linkBackoffBaseMs;
+    this.backoffCapMs = opts.backoffCapMs ?? LIMITS.linkBackoffCapMs;
+    this.replacedBackoffMs = opts.replacedBackoffMs ?? LIMITS.replacedBackoffMs;
+    this.now = opts.now ?? Date.now;
+    this.jitter = opts.jitter ?? Math.random;
+    this.backoffMs = this.backoffBaseMs;
   }
 
-  readonly roles: string[];
-
-  /** true once the server has answered on this link: until then the server
-   *  treats the connection as registered-but-unconfirmed, so it is not
-   *  routable and would be replaced by the node's previous link. */
+  /** true once the server answered `ready` on this link */
   linkAlive(): boolean {
-    return this.live && this.sock !== null && !this.sock!.destroyed;
+    return this.live && this.sock !== null && !this.sock.destroyed;
   }
 
   status(): LinkStatus {
@@ -294,6 +322,9 @@ export class NodeLink {
       connects: this.connects,
       consecutiveConnectFails: this.consecutiveConnectFails,
       lastError: this.lastError,
+      conflict: this.conflict,
+      revoked: this.revoked,
+      serverVersion: this.serverVersion,
     };
   }
 
@@ -325,14 +356,12 @@ export class NodeLink {
     this.stopped = true;
     try { this.sock?.destroy(); } catch { /* gone */ }
     this.live = false;
-    this.registered = false;
     this.setState("offline");
   }
 
   /** encrypt with the session keys and count the frame: the Noise nonce is
    *  32 bits, and a reused nonce reuses a keystream, so the link redials long
-   *  before the counter can wrap. Every frame on the connection counts, plain
-   *  or encrypted — one counter, one rule. */
+   *  before the counter can wrap. Every frame on the connection counts. */
   private wrap(obj: Record<string, unknown>): Record<string, unknown> {
     this.sentFrames++;
     if (this.sentFrames >= this.sendCounterMax) {
@@ -343,19 +372,46 @@ export class NodeLink {
     return this.session.send(obj) as Record<string, unknown>;
   }
 
+  /** send one frame to the server (the executor uses this for events,
+   *  receipts, goal_status, goal_accepted, attached…). False when the link
+   *  is not up. */
+  sendFrame(obj: Record<string, unknown>): boolean {
+    if (!this.session || !this.sock || this.sock.destroyed) return false;
+    try {
+      this.sock.write(JSON.stringify(this.wrap(obj)) + "\n");
+      return true;
+    } catch {
+      this.dropLink?.("link write failed");
+      return false;
+    }
+  }
+
   private async loop(): Promise<void> {
-    while (!this.stopped) {
+    while (!this.stopped && !this.revoked) {
+      if (this.now() < this.conflictUntil) {
+        this.setState("conflict");
+        // 10 min backoff, checked in slices so stop() is honoured
+        while (!this.stopped && !this.revoked && this.now() < this.conflictUntil) {
+          await sleep(Math.min(250, Math.max(1, this.conflictUntil - this.now())));
+        }
+        continue;
+      }
+      this.conflict = false;
       this.setState("connecting");
       const connectsBefore = this.connects;
       try {
         await new Promise<void>((resolveLink) => {
+          if (!this.noiseKey?.serverPub) {
+            this.lastError = "node identity has no server pin; join this node with a bundle";
+            resolveLink();
+            return;
+          }
           const [host, portStr] = this.endpoint.split(":");
           const port = Number(portStr) || 9700;
           // NOTE: no connect({timeout}) — that installs an IDLE timeout and
           // would drop the link during quiet goal phases (AGENTS.md §4.4).
           const sock = connect({ host: host || "127.0.0.1", port }, () => {
             sock.setNoDelay?.(true);
-            // 内核保活：对端整机消失（拔线/崩溃）时不会留下半开连接
             sock.setKeepAlive?.(true, 10000);
           });
           this.sock = sock;
@@ -373,22 +429,22 @@ export class NodeLink {
             closed = true;
             if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
             if (this.dropLink) this.dropLink = null;
-            this.registered = false;
             this.live = false;
             this.session = null;
+            this.sessionId = null;
             this.lastError = why;
             try { sock.destroy(); } catch { /* gone */ }
             resolveLink();
           };
           this.dropLink = fail;
-          // 注册后立刻 ping：在 v1.1.9 registry 上，第一帧合法数据帧才让这条
-          // 连接成为在线链路（confirm）；之后每 heartbeatMs 一次。只认 pong
-          // 是否回来——安静本身不触发重连。
+          // after registration: confirm, then ping at once and every
+          // heartbeatMs. Only whether pongs come back matters — quietness
+          // itself never redials.
           const startHeartbeat = (): void => {
-            this.lastPongMs = Date.now();
+            this.lastPongMs = this.now();
             if (heartbeat) clearInterval(heartbeat);
             heartbeat = setInterval(() => {
-              if (Date.now() - this.lastPongMs > this.pongTimeoutMs) {
+              if (this.now() - this.lastPongMs > this.pongTimeoutMs) {
                 fail(`no pong for ${this.pongTimeoutMs}ms`);
                 return;
               }
@@ -404,119 +460,172 @@ export class NodeLink {
             if (!line || closed) return;
             if (handshakePending) {
               let reply: Record<string, unknown>;
-              try { reply = JSON.parse(line); } catch { return; }
+              try { reply = JSON.parse(line); } catch { fail("handshake reply not JSON"); return; }
               if (reply.type === "error") {
-                // 透出服务端拒绝原因（roles/身份），不要包装成握手解析错误
-                fail(`register rejected: ${String(reply.message ?? reply.code ?? "")}`);
+                fail(`register rejected: ${String(reply.code ?? "")} ${String(reply.message ?? "")}`.trim());
                 return;
               }
+              let res: { session: LinkSession; payload: Buffer };
               try {
-                const res = handshakePending.finish(reply);
-                this.session = res.session;
-                handshakePending = null;
+                // the same fake registry answers `register` and `ping` + `list-nodes`
+                res = handshakePending.finish(reply) as never;
               } catch (err) {
                 fail(`handshake failed: ${(err as Error).message}`);
                 return;
               }
-              this.markRegistered(reply.roles);
+              handshakePending = null;
+              let payload: Record<string, unknown>;
+              try {
+                payload = JSON.parse(res.payload.toString("utf8")) as Record<string, unknown>;
+              } catch {
+                fail("handshake payload not JSON");
+                return;
+              }
+              if (payload.nodeId !== this.nodeId) {
+                fail("handshake payload is for another nodeId");
+                return;
+              }
+              this.session = res.session;
+              this.sessionId = typeof payload.session === "string" ? payload.session : null;
+              this.serverVersion = typeof payload.serverVersion === "string" ? payload.serverVersion : null;
+              // the server's enrollment record is authoritative
+              if (Array.isArray(payload.roles) && payload.roles.length) {
+                this.roles.splice(0, this.roles.length, ...(payload.roles as string[]));
+              }
+              this.markRegistered();
+              try {
+                // the first encrypted frame: the server marks us online and
+                // tells the previous connection it was replaced
+                send({ cmd: "confirm", session: this.sessionId });
+              } catch { /* fail() already ran */ }
+              this.onEnrolled?.();
+              this.enrollToken = null;
               startHeartbeat();
               return;
             }
+            let msg: Record<string, unknown>;
             if (this.session) {
               let frame: Record<string, unknown>;
               try { frame = JSON.parse(line); } catch { return; }
-              let msg: Record<string, unknown>;
               try {
-                msg = JSON.parse(this.session.recv(frame).toString("utf8"));
+                msg = JSON.parse(this.session.recv(frame).toString("utf8")) as Record<string, unknown>;
               } catch {
                 fail("noise frame rejected"); // tamper/replay: fail-closed
                 return;
               }
-              this.dispatchInbound(msg);
-              return;
+            } else {
+              try { msg = JSON.parse(line) as Record<string, unknown>; } catch { return; }
             }
-            let msg: Record<string, unknown>;
-            try { msg = JSON.parse(line) as Record<string, unknown>; } catch { return; }
-            if (!this.registered) {
-              if (msg.type !== "registered") {
-                fail(`register rejected: ${JSON.stringify(msg).slice(0, 160)}`);
-                return;
-              }
-              this.markRegistered(msg.roles);
-              startHeartbeat();
-              return;
-            }
-            this.dispatchInbound(msg);
+            this.dispatchInbound(msg, fail, send);
           });
-          // outbound register (noise when a paired identity exists)
-          if (this.noiseKey && !this.noiseKey.masterPub) {
-            fail("paired identity has no server pin; re-pair this node");
+          // outbound register: always Noise_IK v2 (rao-link/2)
+          if (!this.noiseKey) {
+            fail("no node identity (join this node first)");
             return;
           }
-          if (this.noiseKey) {
+          const payload: Record<string, unknown> = {
+            roles: [...this.roles],
+            caps: this.caps,
+            version: RAO_VERSION,
+          };
+          if (this.enrollToken) payload.enroll = { token: this.enrollToken };
+          try {
             const init = initiatorHandshake(
               {
                 priv: Buffer.from(this.noiseKey.priv, "base64"),
                 pub: Buffer.from(this.noiseKey.pub, "base64"),
               },
-              Buffer.from(this.noiseKey.masterPub, "base64"),
-              `rao-node-link|v1|${this.nodeId}`,
-              Buffer.from(JSON.stringify({ kind: "initiator" }), "utf8"),
+              Buffer.from(this.noiseKey.serverPub, "base64"),
+              `rao-node-link|v2|${this.nodeId}`,
+              Buffer.from(JSON.stringify(payload), "utf8"),
             );
             handshakePending = init;
             send({
-              cmd: "register", nodeId: this.nodeId, token: this.token,
-              roles: this.roles, sec: "noise-ik-v1",
-              e: init.frame.e, s: init.frame.s, pl: init.frame.pl,
+              cmd: "register", link: LINK_VERSION, nodeId: this.nodeId,
+              sec: "noise-ik-v2", e: init.frame.e, s: init.frame.s, pl: init.frame.pl,
+              version: this.serverVersion ?? undefined,
             });
-          } else {
-            send({
-              cmd: "register", nodeId: this.nodeId, token: this.token,
-              roles: this.roles,
-            });
+          } catch (err) {
+            fail(`register failed: ${(err as Error).message}`);
           }
         });
       } catch (err) {
         this.lastError = String((err as Error)?.message ?? err);
       }
       if (this.stopped) break;
+      if (this.revoked) break;
+      if (this.now() < this.conflictUntil) continue; // conflict wait at top
       if (this.connects > connectsBefore) {
-        // the link was up and is now gone: an ordinary redial, no self-heal
-        this.backoffMs = 500;
+        this.backoffMs = this.backoffBaseMs;
       } else {
         this.consecutiveConnectFails++;
         this.lastError ||= "could not register";
         if (this.onUnreachable && this.consecutiveConnectFails >= this.selfHealFails) {
-          this.consecutiveConnectFails = 0; // avoid probing on every round
+          this.consecutiveConnectFails = 0;
           try { await this.onUnreachable(); } catch { /* the hook decides */ }
         }
-        await new Promise((r) => setTimeout(r, this.backoffMs));
-        this.backoffMs = Math.min(this.backoffMs * 2, 15_000);
+        const base = this.backoffMs;
+        const wait = base * (0.5 + 0.5 * this.jitter());
+        await sleep(wait);
+        this.backoffMs = Math.min(this.backoffMs * 2, this.backoffCapMs);
       }
     }
     this.setState("offline");
   }
 
-  private markRegistered(roles: unknown): void {
-    this.registered = true;
+  private markRegistered(): void {
     this.connects++;
     this.consecutiveConnectFails = 0;
     this.lastError = "";
-    this.backoffMs = 500;
-    // the server's enrollment record is authoritative
-    if (Array.isArray(roles) && roles.length) {
-      this.roles.splice(0, this.roles.length, ...(roles as string[]));
-    }
+    this.backoffMs = this.backoffBaseMs;
     this.setState("registered");
   }
 
-  private dispatchInbound(msg: Record<string, unknown>): void {
+  private dispatchInbound(
+    msg: Record<string, unknown>,
+    fail: (why: string) => void,
+    send: (obj: Record<string, unknown>) => void,
+  ): void {
     const type = msg.type as string | undefined;
-    if (type === "pong") {
-      // the server answered on this link: it is live (and was confirmed)
-      this.lastPongMs = Date.now();
+    if (type === "ready") {
+      // confirmed on the server: the link is online (and took the nodeId over)
       this.live = true;
+      this.lastPongMs = this.now();
       this.setState("live");
+      return;
+    }
+    if (type === "replaced") {
+      // another connection presented this nodeId and confirmed: stay away
+      // for 10 minutes instead of kicking it back
+      this.conflict = true;
+      this.conflictUntil = this.now() + this.replacedBackoffMs;
+      fail(`${ErrorCode.ConnectionReplaced}: another connection with nodeId ${this.nodeId} took over`);
+      return;
+    }
+    if (type === "revoked") {
+      this.revoked = true;
+      fail(`${ErrorCode.NodeRevoked}: node ${this.nodeId} was revoked on the server`);
+      return;
+    }
+    if (type === "pong") {
+      this.lastPongMs = this.now();
+      if (!this.live) {
+        this.live = true;
+        this.setState("live");
+      }
+      return;
+    }
+    if (msg.cmd === "ping") {
+      // server heartbeat: answer at once
+      try { send({ cmd: "pong", ts: this.now() }); } catch { /* fail() ran */ }
+      return;
+    }
+    if (msg.cmd === "goal" || msg.cmd === "inject" || msg.cmd === "status" || msg.cmd === "attach") {
+      this.executor?.handleFrame(msg);
+      return;
+    }
+    if (type === "error" && !msg.goalId) {
+      fail(`register rejected: ${String(msg.code ?? "")} ${String(msg.message ?? "")}`.trim());
       return;
     }
     if (type === "route-ack") {
@@ -567,7 +676,7 @@ export class NodeLink {
     timeoutMs: number,
   ): Promise<RouteAck> {
     this.requireLink();
-    const p = new Promise<RouteAck>((resolve) => {
+    return new Promise<RouteAck>((resolve) => {
       this.routeAckWaiters.set(routeAckId, resolve);
       setTimeout(() => {
         if (this.routeAckWaiters.delete(routeAckId)) {
@@ -587,10 +696,9 @@ export class NodeLink {
         });
       }
     });
-    return p;
   }
 
-  /* -- routing API used by the link transport ------------------------------ */
+  /* -- routing API --------------------------------------------------------- */
 
   openChannel(goalId: string): RegistryChannel {
     let ch = this.channels.get(goalId);
@@ -612,7 +720,8 @@ export class NodeLink {
     timeoutMs = 10_000,
   ): Promise<RouteAck> {
     const routeAckId = `rg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    // envelope: initiator identity + provenance + hop budget (per protocol)
+    // the server adds initiatorId / provenance / hopBudget; the envelope
+    // already carries a hopBudget cap
     const envelope = {
       ...(goal as Record<string, unknown>),
       hopBudget: (goal as Record<string, unknown>).hopBudget ?? 2,
@@ -648,6 +757,28 @@ export class NodeLink {
     return receipt?.queued === "delivered" || receipt?.queued === "pending";
   }
 
+  async routeCancel(
+    target: string,
+    goalId: string,
+    reason: string,
+    waitAckMs = 10_000,
+  ): Promise<boolean> {
+    const ack = String(`ack-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    const routeAckId = `rc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const ackPromise = new Promise<Record<string, unknown> | null>((resolve) => {
+      this.receiptWaiters.set(ack, resolve);
+      setTimeout(() => {
+        if (this.receiptWaiters.delete(ack)) resolve(null);
+      }, waitAckMs).unref?.();
+    });
+    const routeAck = await this.request({
+      cmd: "route-cancel", target, goalId, reason, ack, routeAckId,
+    }, routeAckId, waitAckMs);
+    if (!routeAck.accepted) return false;
+    const receipt = await ackPromise;
+    return receipt?.queued === "delivered" || receipt?.queued === "pending";
+  }
+
   async routeStatus(
     target: string,
     goalId: string,
@@ -669,7 +800,7 @@ export class NodeLink {
           .find((m) => m.type === "goal_snapshot");
         if (snap) return snap;
       }
-      await new Promise((r) => setTimeout(r, 50));
+      await sleep(50);
     }
     return null;
   }
@@ -687,21 +818,76 @@ export class NodeLink {
     }
   }
 
-  async listNodes(timeoutMs = 8_000): Promise<RegistryNodeInfo[]> {
+  /** the server's directory, or null when no answer arrived in time (the
+   *  caller must not mistake that for an empty directory) */
+  async listNodes(timeoutMs = 8_000): Promise<RegistryNodeInfo[] | null> {
     this.requireLink();
     const routeAckId = `ln-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const p = new Promise<RegistryNodeInfo[]>((resolve) => {
-      this.listWaiters.set(routeAckId, resolve);
+    return new Promise<RegistryNodeInfo[] | null>((resolve) => {
+      this.listWaiters.set(routeAckId, (nodes) => resolve(nodes));
       setTimeout(() => {
-        if (this.listWaiters.delete(routeAckId)) resolve([]);
+        if (this.listWaiters.delete(routeAckId)) resolve(null);
       }, timeoutMs).unref?.();
       try {
         this.sock!.write(JSON.stringify(this.wrap({ cmd: "list-nodes", routeAckId })) + "\n");
       } catch {
         this.listWaiters.delete(routeAckId);
-        resolve([]);
+        resolve(null);
       }
     });
-    return p;
+  }
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/* ------------------------------------------------------------------------ *
+ * RegistryTransport: rides the node's own link (initiate side of the core).
+ * ------------------------------------------------------------------------ */
+export class RegistryTransport implements Transport {
+  constructor(private readonly client: NodeLink) {}
+
+  async openSession(
+    goalId: string,
+    device: DeviceRecord,
+    goal: import("../protocol.js").DispatchedGoal,
+  ): Promise<GoalChannel> {
+    const ch = this.client.openChannel(goalId);
+    const ack = await this.client.routeGoal(device.id, goal, goalId);
+    if (!ack.accepted) {
+      this.client.closeChannel(goalId);
+      throw new RaoError(
+        (ack.code ?? ErrorCode.NodeOffline) as never,
+        `route denied: ${ack.reason ?? "unknown"}`,
+      );
+    }
+    return ch;
+  }
+
+  async openResumeSession(goalId: string, device: DeviceRecord): Promise<GoalChannel> {
+    const ch = this.client.openChannel(goalId);
+    await this.client.routeAttach(device.id, goalId);
+    return ch;
+  }
+
+  async steer(
+    device: DeviceRecord,
+    goalId: string,
+    payload: Record<string, unknown>,
+  ): Promise<boolean> {
+    if (payload.type === "cancel") {
+      return this.client.routeCancel(device.id, goalId, String(payload.reason ?? "user requested"));
+    }
+    return this.client.routeSteer(device.id, goalId, payload);
+  }
+
+  async goalEvents(
+    device: DeviceRecord,
+    goalId: string,
+  ): Promise<import("../protocol.js").RaoEvent[] | null> {
+    const snap = await this.client.routeStatus(device.id, goalId);
+    if (snap && snap.type === "goal_snapshot") {
+      return (snap.events ?? []) as import("../protocol.js").RaoEvent[];
+    }
+    return null;
   }
 }

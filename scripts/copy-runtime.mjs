@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * Build step: ship the zero-dependency runtime (.mjs) into dist/runtime so
- * provision/runtimeDir() resolve correctly in the compiled package.
- * (tsconfig excludes src/runtime from compilation — the files are deployed
- * verbatim, never transpiled.)
+ * Build step: copy the zero-dependency runtime (.mjs) into dist/runtime so
+ * the compiled core (dist/core/*) can import it (rda.mjs / noise.mjs).
+ * tsconfig excludes src/runtime from compilation — the files are shipped
+ * verbatim, never transpiled; they must stay dependency-free.
  */
 import { mkdirSync, copyFileSync, readdirSync } from "node:fs";
 import { join, dirname } from "node:path";

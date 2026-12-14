@@ -78,7 +78,6 @@ export interface GoalChannel {
   stderr_text: string[];
   exit_code: number | null;
   killed: boolean;
-  supports_resume: boolean;
   /** resolve when an event exists at index >= since; [null, since] on timeout */
   waitEvent(since: number, timeoutMs: number): Promise<[RaoEvent | null, number]>;
   /** send steer/cancel into the live session; false when undeliverable */
@@ -98,12 +97,6 @@ export interface Transport {
   ): Promise<GoalChannel>;
   /** daemon-mode reconnect: replays the goal's buffered events */
   openResumeSession?(goalId: string, device: DeviceRecord): Promise<GoalChannel>;
-  /** false when openResumeSession exists but can never work for this device
-   *  (a spawn-only transport, say). Recovery then fails the goal at once
-   *  instead of retrying for its whole budget. */
-  canResume?(device: DeviceRecord): boolean;
-  /** idempotent runtime preparation (provision compares codeHash) */
-  provision?(device: DeviceRecord): Promise<unknown>;
   /** control-plane steer/cancel on a fresh connection (immune to bridge state) */
   steer?(device: DeviceRecord, goalId: string, payload: Record<string, unknown>): Promise<boolean>;
   /** authoritative event buffer (mirror reconcile at finalize); null = unknown */
@@ -517,9 +510,6 @@ export class GoalRun {
         // "running" is on disk before anything is sent — a record that says
         // "queued" after a crash was therefore never dispatched
         await this.orch.persistNow(this);
-        if (this.orch.transport.provision) {
-          await this.orch.transport.provision(this.device);
-        }
         try {
           this.chan = await this.orch.transport.openSession(
             this.goalId,
@@ -540,8 +530,7 @@ export class GoalRun {
           this.setState("cancelled");
           return;
         }
-        if (this.chan.supports_resume) await this.pumpDaemon();
-        else await this.pumpSpawn();
+        await this.pumpDaemon();
       });
     } catch (err) {
       this.error = `orchestrator error: ${String(err)}`;
@@ -555,8 +544,7 @@ export class GoalRun {
   private async recoverLoop(): Promise<void> {
     try {
       await this.orch.withSlot(this, async () => {
-        const t = this.orch.transport;
-        if (!t.openResumeSession || t.canResume?.(this.device) === false) {
+        if (!this.orch.transport.openResumeSession) {
           this.error = "this transport cannot re-attach goals; the result is unknown";
           this.setState("failed");
           return;
@@ -570,43 +558,6 @@ export class GoalRun {
     } finally {
       await this.finalize();
     }
-  }
-
-  /** spawn mode: single blocking session, no resume */
-  private async pumpSpawn(): Promise<void> {
-    const chan = this.chan;
-    if (!chan) throw new RaoError(ErrorCode.InternalError, "no channel");
-    const silenceMs =
-      this.goal.constraints?.eventSilenceMs ?? LIMITS.eventSilenceMs;
-    let idx = 0;
-    let lastEventMs = Date.now();
-    for (;;) {
-      const [ev, newIdx] = await chan.waitEvent(idx, PUMP_SLICE_MS);
-      const now = Date.now();
-      if (ev) {
-        idx = newIdx;
-        lastEventMs = now;
-        this.noteEvent(ev);
-        if (this.applyEvent(ev)) return;
-      }
-      // enforcement backstop (sticky decisions made BEFORE force-cancel)
-      if (await this.enforceBudget(now)) return;
-      if (now - lastEventMs > silenceMs) {
-        this.setState("failed");
-        await this.forceCancel("event silence watchdog");
-        return;
-      }
-      if (chan.exit_code !== null && idx >= chan.events.length) break;
-    }
-    // exited without a result event
-    const cancelled = chan.killed || this.cancelRequested;
-    this.result = emptyResult(
-      cancelled ? "cancelled" : "failed",
-      `RDA exited (code=${chan.exit_code}) without a result event`,
-      this.attemptCount,
-      Date.now() - this.dispatchedMs,
-    );
-    this.setState(cancelled ? "cancelled" : "failed");
   }
 
   /** daemon mode: reconnect + attach on loss, replayed events deduped by seq */

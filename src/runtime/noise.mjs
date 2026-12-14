@@ -205,7 +205,12 @@ export function noiseResponderHandshake(staticKey, prologue, frame, seenEphemera
   mixHash(hs, ephR.pub);
   mixKey(hs, x25519Dh(ephR.priv, ephPub)); // ee
   mixKey(hs, x25519Dh(ephR.priv, initiatorPub)); // se
-  const pl2Ct = seal(hs, payload);
+  // payload may be a function of what the initiator sent: rao-link/2 decides
+  // the node's roles / session AFTER decrypting ik1 and seals them into ik2
+  const pl2 = typeof payload === "function"
+    ? payload({ payload: pl, initiatorStaticPub: initiatorPub })
+    : payload;
+  const pl2Ct = seal(hs, pl2);
   mixHash(hs, pl2Ct);
   return {
     reply: {

@@ -48,7 +48,11 @@ function stdoutSink(ev) {
 function shellInvocation(cmd) {
   if (process.platform === "win32") {
     const comspec = process.env.ComSpec || "cmd.exe";
-    return { file: comspec, args: ["/d", "/s", "/c", cmd], verbatim: true };
+    // cmd /S strips the first and last quote of the /c argument, so a command
+    // that STARTS with a quoted path ("C:\Program Files\...") lost its
+    // quotes and turned into C:\Program. Wrapping the whole command in one
+    // more pair of quotes is the Node.js-documented way to pass it intact.
+    return { file: comspec, args: ["/d", "/s", "/c", `"${cmd}"`], verbatim: true };
   }
   return { file: "/bin/sh", args: ["-c", cmd], verbatim: false };
 }
@@ -100,13 +104,14 @@ export function killTree(child) {
 }
 
 export function runShell(cmd, opts = {}) {
-  const { cwd, timeoutMs = 120000, maxBuffer = 2 * 1024 * 1024, abort } = opts;
+  const { cwd, timeoutMs = 120000, maxBuffer = 2 * 1024 * 1024, abort, env } = opts;
   return new Promise((resolve) => {
     const sh = shellInvocation(cmd);
     let child;
     try {
       child = spawn(sh.file, sh.args, treeSpawnOptions({
         cwd: cwd || undefined,
+        env: env || undefined,
         stdio: ["ignore", "pipe", "pipe"], // DEVNULL stdin (B-series fix)
         windowsVerbatimArguments: sh.verbatim,
         windowsHide: true,
@@ -228,6 +233,9 @@ export class GoalEngine {
     this.maxSteps = Number(this.constraints.maxSteps ?? DEFAULTS.maxSteps);
     this.sink = opts.sink ?? stdoutSink;
     this.stateDir = opts.stateDir ?? join(homedir(), ".rao");
+    // tool environment snapshot / executor.env (DESIGN-V2 §13.5): every
+    // child process of a step gets this environment when set
+    this.env = opts.env ?? null;
     this.injections = []; // drained by pollInjections(); feed via inject()
     this.cancelled = false;
     this.cancelRequested = false; // a cancel is queued (not applied yet)
@@ -440,6 +448,7 @@ export class GoalEngine {
         cwd: base,
         timeoutMs: timeoutS,
         abort: () => this.cancelRequested,
+        env: this.env || undefined,
       });
       if (res.aborted) this.pollInjections(); // apply the queued cancel now
       if (res.timedOut) {
@@ -560,6 +569,7 @@ export class GoalEngine {
     try {
       proc = spawn(claudeBin, cmd, treeSpawnOptions({
         cwd,
+        env: this.env || undefined,
         stdio: ["ignore", "pipe", "pipe"], // DEVNULL stdin
         windowsHide: true,
       }));

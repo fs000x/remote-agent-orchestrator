@@ -1,160 +1,328 @@
 /**
- * rao registry — 注册路由服务端（扁平模式核心组件，v1.1）。
+ * rao server — the registry / routing / enrollment / admin service
+ * (DESIGN-V2 §5.1, §6, §7, §14). One process per deployment, listens on
+ * 9700 for node links (rao-link/2 only; v1 nodes get
+ * LINK_VERSION_UNSUPPORTED) and keeps its state in a data directory:
  *
- * 职责（且仅此四项）：
- *   ① 节点目录：nodeId → 连接/角色/公钥；在线状态
- *   ② 路由：INITIATOR 的 route-goal/steer/cancel/status/attach 转发到
- *      EXECUTOR，事件/回执/goal_status 按 goal 台账路由回发起节点
- *   ③ 授权强制：initiate 角色必须来自配对登记（纯 token 注册只给 execute）；
- *      全员可达（无成对 ACL）
- *   ④ goal 台账（内存）：goalId → {initiatorId, targetId, state}
+ *   server-key.json      X25519 static identity root (0600, back it up)
+ *   nodes.json           nodeId → roles / pub / createdAt / lastSeen / revoked / remoteVersion
+ *   bundles.json         bundleId → nodeId / roles / tokenHash / exp / usedAt (never the token)
+ *   local-admin.token    loopback-only admin CLI credential (0600)
+ *   audit.log            JSON Lines, 10 MB × 5
  *
- * 明文边界（v1 已拍板）：Registry 可见 goal 明文，不持久化；不持有设备
- * 密码；不持有任何私钥。角色/组件命名见 AGENTS.md（冻结，不得另造）。
+ * Register (§6.1): Noise_IK v2 with prologue `rao-node-link|v2|<nodeId>`;
+ * the token is only ever in the encrypted payload (pl); first registration
+ * trusts a bundle token, after that the initiator key must equal the one on
+ * file; the node first confirms with an encrypted `confirm` frame and only
+ * then replaces the previous connection (§6.2, 5 s confirm timeout).
  *
- * Wire（JSON lines；兼容既有节点模式帧）：
- *   节点 → 服务端:
- *     {"cmd":"register","nodeId":...,"token":...,"roles":[...]}   （可带 Noise_IK ik1 字段）
- *     {"cmd":"route-goal","target":...,"goal":{...},"routeAckId":...}
- *     {"cmd":"route-steer","target":...,"goalId":...,"payload":{...},"ack":...,"routeAckId":...}
- *     {"cmd":"route-cancel","target":...,"goalId":...,"reason":...,"routeAckId":...}
- *     {"cmd":"route-status","target":...,"goalId":...,"routeAckId":...}
- *     {"cmd":"route-attach","target":...,"goalId":...,"routeAckId":...}
- *     {"cmd":"list-nodes","routeAckId":...}
- *   服务端 → 节点:
- *     {"type":"registered","nodeId":...,"roles":[...]}
- *     {"type":"route-ack","routeAckId":...,"accepted":bool,"reason"?,"code"?}
- *     {"cmd":"goal","goal":{...,"initiatorId":...,"provenance":[...],"hopBudget":N}}
- *     {"cmd":"inject","goalId":...,"payload":{...},"ack":...}
- *     {"type":"event"/"goal_status"/"receipt"/"goal_accepted"/"attached"/"goal_snapshot", ...}
+ * Routing (§6.4): the goal ledger is in memory; only the goal's executor
+ * may send frames back for it; route-goal waits up to 3 s for the executor's
+ * goal_accepted/goal_rejected; route-attach without a ledger entry waits
+ * for `attached.initiatorId` to match before rebuilding the entry.
  *
- * v1.1.9 hardening（wire 向后兼容）:
- *   ① 注册 ≠ 上线：新连接要先用会话密钥发过一帧合法数据帧，才替换该 nodeId
- *      的旧连接并计入在线目录（confirm）。重放的 ik1 没有会话密钥，走不到这一步。
- *   ② 管理类一次性命令 pair-create / node-revoke / node-restore 只接受回环来源
- *      + admin token（~/.rao/admin-token），不再与注册令牌共用。
- *   ③ 按行读取带长度上限；未注册的连接有一次性握手前超时与连接数上限。
- *
- * Ported/evolved from src/master.ts (v1.0.0 MasterServer).
+ * Admin (§6.5): an `admin`-role node or the loopback `local-admin`
+ * connection sends {cmd:"admin", op, params, adminReqId}.
  */
 import { createServer, type Server, type Socket } from "node:net";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { z } from "zod";
 import { RAO_VERSION } from "../version.js";
-import { ErrorCode, LIMITS } from "../protocol.js";
-import { attachLineReader } from "../wire.js";
-import type { GoalChannel, Transport } from "../orchestrator.js";
-import type { DeviceRecord } from "../devices.js";
-import type { RegistryClient } from "./client.js";
 import {
-  NoiseError, noiseResponderHandshake, noiseSplit,
+  ErrorCode, LIMITS, LINK_VERSION, type ErrorCodeValue,
+} from "../protocol.js";
+import { attachLineReader } from "../wire.js";
+import {
+  NoiseError, noiseResponderHandshake, noiseSplit, x25519PublicFromPrivate,
 } from "../runtime/noise.mjs";
+import { tokenEquals } from "../core/credentials.js";
+import { writeFileAtomic, writeFileAtomicSync, parseJsonStrict, FileError } from "../core/jsonfile.js";
+import { AuditLog } from "../core/audit.js";
+import {
+  ROLES, encodeJoinBundle, fingerprintOf, type NodeRole,
+} from "../core/join.js";
+import { NODE_ID_PATTERN } from "../core/config.js";
+import { isLoopbackAddress } from "../core/netaddr.js";
+
+export { isLoopbackAddress };
 
 export function raoStateDir(): string {
   return process.env.RAO_STATE_DIR || join(homedir(), ".rao");
 }
 
-/** enrollment token file (legacy name kept for compatibility). Given to every
- *  node — which is exactly why it must not authorize admin commands. */
-export function registryTokenPath(): string {
-  return join(raoStateDir(), "master-token");
+export interface ServerPaths {
+  dir: string;
+  key: string;
+  nodes: string;
+  bundles: string;
+  adminToken: string;
+  audit: string;
+  config: string;
 }
 
-export function registryNodesPath(): string {
-  return join(raoStateDir(), "nodes.json");
+export function serverPaths(dir: string = join(raoStateDir(), "server")): ServerPaths {
+  return {
+    dir,
+    key: join(dir, "server-key.json"),
+    nodes: join(dir, "nodes.json"),
+    bundles: join(dir, "bundles.json"),
+    adminToken: join(dir, "local-admin.token"),
+    audit: join(dir, "audit.log"),
+    config: join(dir, "server.json"),
+  };
 }
 
-/** enrolled device identities: pub + granted roles */
-export function registryNoiseEnrollPath(): string {
-  return join(raoStateDir(), "nodes-noise.json");
+/* ------------------------------------------------------------------ *
+ * server.json (§12.3)
+ * ------------------------------------------------------------------ */
+const section = <T extends z.ZodTypeAny>(schema: T): z.ZodEffects<T> =>
+  z.preprocess((v) => v ?? {}, schema);
+
+export const ServerConfigSchema = z
+  .object({
+    link: section(z
+      .object({
+        bind: z.string().min(3).default("0.0.0.0:9700"),
+        maxConnections: z.number().int().min(1).default(LIMITS.maxConnections),
+        maxConnectionsPerIp: z.number().int().min(1).default(LIMITS.maxConnectionsPerIp),
+        preAuthTimeoutSec: z.number().int().min(1).default(10),
+        frameMax: z.number().int().min(1024).default(65536),
+        /** what a join bundle names as `srv`; default 127.0.0.1:<bound port> */
+        publicAddress: z.string().regex(/^[^\s:]+:\d{1,5}$/, "host:port").optional(),
+      })
+      .strict()),
+    status: section(z
+      .object({
+        enable: z.boolean().default(false),
+        bind: z.string().min(3).default("127.0.0.1:9701"),
+      })
+      .strict()),
+    bundle: section(z
+      .object({ ttlSec: z.number().int().min(1).default(LIMITS.bundleTtlSec) })
+      .strict()),
+  })
+  .strict();
+export type ServerConfig = z.infer<typeof ServerConfigSchema>;
+
+export function defaultServerConfig(): ServerConfig {
+  return {
+    link: {
+      bind: "0.0.0.0:9700",
+      maxConnections: LIMITS.maxConnections,
+      maxConnectionsPerIp: LIMITS.maxConnectionsPerIp,
+      preAuthTimeoutSec: 10,
+      frameMax: 65536,
+    },
+    status: { enable: false, bind: "127.0.0.1:9701" },
+    bundle: { ttlSec: LIMITS.bundleTtlSec },
+  };
 }
 
-function ensureTokenFile(path: string): string {
+export function parseServerConfig(raw: unknown, path: string = "<server config>"): ServerConfig {
+  const r = ServerConfigSchema.safeParse(raw);
+  if (r.success) return r.data;
+  const issues = r.error.issues
+    .map((i) => `${i.path.length ? `${i.path.join(".")}: ` : ""}${i.message}`)
+    .join("; ");
+  throw new FileError(`${path}: invalid server config — ${issues}`, path);
+}
+
+export async function loadServerConfig(path: string = serverPaths().config): Promise<ServerConfig> {
+  let text: string;
   try {
-    const token = readFileSync(path, "utf8").trim();
-    if (token) return token;
-  } catch { /* generate below */ }
-  const token = randomBytes(20).toString("hex");
-  mkdirSync(raoStateDir(), { recursive: true });
-  writeFileSync(path, token + "\n");
-  try {
-    if (process.platform !== "win32") chmodSync(path, 0o600);
-  } catch { /* ignore */ }
-  return token;
+    text = readFileSync(path, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    const cfg = defaultServerConfig();
+    await writeFileAtomic(path, `${JSON.stringify(cfg, null, 2)}\n`);
+    return cfg;
+  }
+  return parseServerConfig(parseJsonStrict(text, path), path);
 }
 
-export function ensureRegistryToken(): string {
-  return ensureTokenFile(registryTokenPath());
-}
+/* ------------------------------------------------------------------ *
+ * files: identity, nodes, bundles, admin token
+ * ------------------------------------------------------------------ */
+interface KeyFile { priv: string; pub: string }
 
-/** admin token file: authorizes pair-create / node-revoke / node-restore.
- *  v1.1.9: split from the enrollment token, which every enrolled node holds. */
-export function registryAdminTokenPath(): string {
-  return join(raoStateDir(), "admin-token");
-}
-
-export function ensureAdminToken(): string {
-  return ensureTokenFile(registryAdminTokenPath());
-}
-
-/** Admin one-shots are only accepted from loopback. IPv4-mapped IPv6 peers
- *  (::ffff:127.0.0.1) count as loopback. */
-export function isLoopbackAddress(addr: string | undefined): boolean {
-  if (!addr) return false;
-  const a = addr.startsWith("::ffff:") ? addr.slice(7) : addr;
-  return a === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(a);
-}
-
-/** per-IP accounting key: IPv4-mapped IPv6 peers count as their IPv4 address */
-function peerKey(addr: string): string {
-  return addr.startsWith("::ffff:") ? addr.slice(7) : addr;
-}
-
-/** Deliver a final frame and close the connection without a pre-auth guard:
- *  stop reading (more of the rejected input may still be in flight), write,
- *  then FIN. destroy() right after write() can drop the frame — a close with
- *  unread inbound data turns into a RST — so destroy is only the backstop for
- *  a peer that never hangs up. */
-function hangUp(sock: Socket, lastLine: string): void {
-  sock.pause();
-  try {
-    sock.write(lastLine);
-    sock.end();
-  } catch { /* peer gone */ }
-  setTimeout(() => {
-    try { sock.destroy(); } catch { /* already gone */ }
-  }, 1000).unref();
-}
-
-export const KNOWN_ROLES = ["execute", "initiate"] as const;
-type Role = (typeof KNOWN_ROLES)[number];
-
-function validRoles(roles: unknown): roles is Role[] {
-  return Array.isArray(roles) &&
-    roles.length > 0 &&
-    roles.every((r) => KNOWN_ROLES.includes(r as Role));
-}
-
-interface NodeEntry {
-  info: Record<string, unknown>;
-  roles: Role[];
+interface DiskNode {
+  roles: NodeRole[];
+  pub: string;
+  createdAt: number;
   lastSeen: number;
-  sock: Socket | null;
-  peer: string;
-  /** Noise_IK session when the node registered via the secure path */
-  session: NoiseSessionShape | null;
+  revoked: boolean;
+  remoteVersion?: string;
+  capabilities?: Record<string, unknown>;
 }
 
-/** session shape returned by src/runtime/noise.mjs noiseSplit() */
+interface DiskBundle {
+  nodeId: string;
+  roles: NodeRole[];
+  tokenHash: string;
+  exp: number;
+  usedAt: number | null;
+  createdAt: number;
+}
+
+export interface ServerIdentity {
+  key: { priv: Buffer; pub: Buffer };
+  pubB64: string;
+  fingerprint: string;
+  localAdminToken: string;
+}
+
+function ensureToken(path: string): string {
+  try {
+    const t = readFileSync(path, "utf8").trim();
+    if (t) return t;
+  } catch { /* create below */ }
+  const t = randomBytes(24).toString("base64url");
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${t}\n`, { mode: 0o600 });
+  try { if (process.platform !== "win32") chmodSync(path, 0o600); } catch { /* ignore */ }
+  return t;
+}
+
+/** load or create the server's static key + local-admin token (idempotent) */
+export async function ensureServerIdentity(paths: ServerPaths): Promise<ServerIdentity> {
+  mkdirSync(paths.dir, { recursive: true });
+  let key: KeyFile;
+  try {
+    key = JSON.parse(readFileSync(paths.key, "utf8")) as KeyFile;
+    if (!key.priv || !key.pub) throw new Error("incomplete key file");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT" && !/incomplete/.test(String(err))) throw err;
+    const { x25519Generate } = (await import("../runtime/noise.mjs")) as {
+      x25519Generate(): { priv: Buffer; pub: Buffer };
+    };
+    const kp = x25519Generate();
+    key = { priv: kp.priv.toString("base64"), pub: kp.pub.toString("base64") };
+    await writeFileAtomic(paths.key, `${JSON.stringify(key, null, 2)}\n`, { mode: 0o600 });
+  }
+  const localAdminToken = ensureToken(paths.adminToken);
+  return {
+    key: { priv: Buffer.from(key.priv, "base64"), pub: Buffer.from(key.pub, "base64") },
+    pubB64: key.pub,
+    fingerprint: fingerprintOf(key.pub),
+    localAdminToken,
+  };
+}
+
+function readJsonMap<T>(path: string): Record<string, T> {
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, T> : {};
+  } catch {
+    return {};
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * bundle minting shared by init and the admin frame
+ * ------------------------------------------------------------------ */
+export function tokenHashOf(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+export interface MintedBundle {
+  bundle: string;
+  bundleId: string;
+  nodeId: string;
+  roles: NodeRole[];
+  /** unix seconds */
+  exp: number;
+}
+
+export function buildBundle(o: {
+  publicAddress: string;
+  pubB64: string;
+  nodeId: string;
+  roles: NodeRole[];
+  token: string;
+  expSec: number;
+}): { text: string; fp: string } {
+  const fp = fingerprintOf(o.pubB64);
+  return {
+    text: encodeJoinBundle({
+      v: 2, srv: o.publicAddress, pub: o.pubB64, fp,
+      tok: o.token, nid: o.nodeId, roles: o.roles, exp: o.expSec,
+    }),
+    fp,
+  };
+}
+
+export interface InitResult {
+  dataDir: string;
+  fingerprint: string;
+  publicKey: string;
+  localAdminToken?: string;
+  adminBundle: string | null;
+  adminNodeId: string | null;
+  adminBundleExp: number | null;
+  createdAdminBundle: boolean;
+}
+
+/** `rao server init` on the data directory. Idempotent: keys and the token
+ *  are kept; an admin bundle is only minted while no admin node exists. */
+export async function initServerData(
+  dataDir: string,
+  opts: { publicAddress?: string; adminNodeId?: string; ttlSec?: number } = {},
+): Promise<InitResult> {
+  const paths = serverPaths(dataDir);
+  const id = await ensureServerIdentity(paths);
+  const nodes = readJsonMap<DiskNode>(paths.nodes);
+  const bundles = readJsonMap<DiskBundle>(paths.bundles);
+  const hasAdmin = Object.values(nodes).some((n) => Array.isArray(n.roles) && n.roles.includes("admin"));
+  let adminBundle: string | null = null;
+  let adminBundleExp: number | null = null;
+  let adminNodeId: string | null = null;
+  let created = false;
+  if (!hasAdmin && opts.adminNodeId) {
+    if (!NODE_ID_PATTERN.test(opts.adminNodeId)) {
+      throw new Error(`invalid admin nodeId: ${opts.adminNodeId}`);
+    }
+    const token = randomBytes(32).toString("base64url");
+    const expSec = Math.floor(Date.now() / 1000) + (opts.ttlSec ?? LIMITS.bundleTtlSec);
+    const bundleId = randomUUID();
+    const built = buildBundle({
+      publicAddress: opts.publicAddress ?? "127.0.0.1:9700",
+      pubB64: id.pubB64, nodeId: opts.adminNodeId, roles: ["admin"], token, expSec,
+    });
+    bundles[bundleId] = {
+      nodeId: opts.adminNodeId, roles: ["admin"], tokenHash: tokenHashOf(token),
+      exp: expSec * 1000, usedAt: null, createdAt: Date.now(),
+    };
+    await writeFileAtomic(paths.bundles, `${JSON.stringify(bundles, null, 2)}\n`, { mode: 0o600 });
+    adminBundle = built.text;
+    adminBundleExp = expSec;
+    adminNodeId = opts.adminNodeId;
+    created = true;
+  }
+  return {
+    dataDir,
+    fingerprint: id.fingerprint,
+    publicKey: id.pubB64,
+    localAdminToken: id.localAdminToken,
+    adminBundle,
+    adminNodeId,
+    adminBundleExp,
+    createdAdminBundle: created,
+  };
+}
+
+/* ------------------------------------------------------------------ *
+ * running server
+ * ------------------------------------------------------------------ */
+type WrappedMsg = Record<string, unknown> & { goalId?: string };
+
 interface NoiseSessionShape {
   send(plaintext: unknown): Record<string, unknown>;
   recv(frame: Record<string, unknown>): Buffer;
 }
-
-type WrappedMsg = Record<string, unknown> & { goalId?: string };
 
 interface LedgerEntry {
   initiatorId: string;
@@ -164,485 +332,377 @@ interface LedgerEntry {
   lastUpdateMs: number;
 }
 
-/** web 台账展示上限（超过淘汰最早的条目；纯内存，无持久化） */
-const MAX_LEDGER_ENTRIES = 500;
-
-interface PairingRecord {
-  pub: string;   // base64
-  roles: Role[];
-  /** denylist: a revoked identity cannot register until re-paired or restored */
-  revoked?: boolean;
+interface Conn {
+  sock: Socket;
+  peer: string;
+  nodeId: string | null;
+  roles: NodeRole[];
+  session: NoiseSessionShape | null;
+  confirmed: boolean;
+  admin: boolean;
+  sessionId: string | null;
+  remoteVersion: string | null;
+  caps: Record<string, unknown>;
+  lastPongMs: number;
+  confirmTimer?: NodeJS.Timeout;
+  dead: boolean;
+  send(obj: Record<string, unknown>): void;
 }
 
-export class RegistryServer {
-  readonly port: number;
-  readonly enrollmentToken: string;
-  /** authorizes admin one-shots (pair-create / node-revoke), loopback only.
-   *  v1.1.9: split from the enrollment token, which every enrolled node holds */
-  readonly adminToken: string;
-  readonly maxConnections: number;
-  readonly maxConnectionsPerIp: number;
-  readonly preAuthTimeoutMs: number;
-  /** E2EE (Noise_IK): server static keypair (null = secure path disabled) */
-  readonly noiseStatic: { priv: Buffer; pub: Buffer } | null;
-  /** handshake-replay guard (per process) */
-  readonly seenEphemerals = new Set<string>();
-  /** pairing one-time codes: code -> {nodeId, roles, expiresMs} */
-  private readonly pairingCodes = new Map<
-    string, { nodeId: string; roles: Role[]; expiresMs: number }
-  >();
-  /** enrolled identities: nodeId -> {pub, roles} (persisted) */
-  private readonly enrolled = new Map<string, PairingRecord>();
-  private readonly nodes = new Map<string, NodeEntry>();
-  /** goal ledger: goalId -> routing record (in-memory only) */
-  private readonly ledger = new Map<string, LedgerEntry>();
-  /** accepted sockets (connection caps) and their per-source-IP counts */
-  private readonly liveSockets = new Set<Socket>();
-  private readonly perIp = new Map<string, number>();
-  private webServer: HttpServer | null = null;
-  private server: Server | null = null;
-  private readonly registryReload: { reload(): Promise<void> } | null;
+interface PendingGoalAck {
+  goalId: string;
+  routeAckId: unknown;
+  conn: Conn;
+  timer: NodeJS.Timeout;
+}
 
-  constructor(opts: {
-    port?: number;
-    registry?: { reload(): Promise<void> };
-    noiseStatic?: { priv: Buffer; pub: Buffer } | null;
-    maxConnections?: number;
-    maxConnectionsPerIp?: number;
-    preAuthTimeoutMs?: number;
-  } = {}) {
-    this.port = opts.port ?? 0;
-    this.registryReload = opts.registry ?? null;
-    this.noiseStatic = opts.noiseStatic ?? null;
-    this.enrollmentToken = ensureRegistryToken();
-    this.adminToken = ensureAdminToken();
-    this.maxConnections = opts.maxConnections ?? LIMITS.maxConnections;
-    this.maxConnectionsPerIp = opts.maxConnectionsPerIp ?? LIMITS.maxConnectionsPerIp;
-    this.preAuthTimeoutMs = opts.preAuthTimeoutMs ?? LIMITS.preAuthTimeoutMs;
-    this.loadEnrollments();
-  }
+interface PendingAttach {
+  goalId: string;
+  routeAckId: unknown;
+  conn: Conn;
+  fromNodeId: string;
+  target: string;
+  timer: NodeJS.Timeout;
+}
 
-  /* -- enrolled identities ------------------------------------------------ */
-
-  private loadEnrollments(): void {
-    try {
-      const raw = JSON.parse(
-        readFileSync(registryNoiseEnrollPath(), "utf8")) as Record<string, unknown>;
-      for (const [nid, rec] of Object.entries(raw)) {
-        // legacy format: nodeId -> pubBase64
-        if (typeof rec === "string") {
-          this.enrolled.set(nid, { pub: rec, roles: ["execute"] });
-        } else if (rec && typeof rec === "object") {
-          const r = rec as { pub?: string; roles?: unknown; revoked?: unknown };
-          if (typeof r.pub === "string") {
-            this.enrolled.set(nid, {
-              pub: r.pub,
-              roles: validRoles(r.roles) ? r.roles : ["execute"],
-              ...(r.revoked === true ? { revoked: true } : {}),
-            });
-          }
-        }
-      }
-    } catch { /* no enrollments yet */ }
-  }
-
-  private persistEnrollments(): void {
-    mkdirSync(raoStateDir(), { recursive: true });
-    const data: Record<string, PairingRecord> = {};
-    for (const [nid, rec] of this.enrolled) {
-      // the file keeps its old shape unless the identity is actually revoked
-      data[nid] = rec.revoked
-        ? { pub: rec.pub, roles: rec.roles, revoked: true }
-        : { pub: rec.pub, roles: rec.roles };
-    }
-    writeFileSync(registryNoiseEnrollPath(), JSON.stringify(data, null, 2));
-  }
-
-  /* -- device pairing v1 (one-time code -> key possession + roles) -------- */
-
-  /** admin-side: mint a one-time pairing code; roles granted at pairing time */
-  createPairingCode(
-    nodeId: string,
-    roles: Role[] = ["execute"],
-  ): { code: string; nodeId: string; roles: Role[]; expiresMs: number } {
-    if (!validRoles(roles)) {
-      throw new Error(`invalid roles: ${JSON.stringify(roles)}`);
-    }
-    const code = String(Math.floor(100000 + Math.random() * 900000));
-    const expiresMs = Date.now() + 5 * 60_000;
-    this.pairingCodes.set(code, { nodeId, roles, expiresMs });
-    for (const [c, rec] of this.pairingCodes) {
-      if (rec.expiresMs < Date.now()) this.pairingCodes.delete(c);
-    }
-    return { code, nodeId, roles, expiresMs };
-  }
-
-  /** device-side: consume a code; verifies key POSSESSION (the device
-   *  generated its noise keypair locally and presents the public half) */
-  private consumePairingCode(
-    code: string, nodeId: string, noisePub: Buffer,
-  ): PairingRecord {
-    const rec = this.pairingCodes.get(code);
-    if (!rec) throw new Error("invalid pairing code");
-    if (rec.expiresMs < Date.now()) {
-      this.pairingCodes.delete(code);
-      throw new Error("pairing code expired");
-    }
-    if (rec.nodeId !== nodeId) {
-      throw new Error("pairing code was issued for a different nodeId");
-    }
-    this.pairingCodes.delete(code); // one-time
-    // a fresh pairing code is the way back for a revoked identity: re-enrolling
-    // replaces the record, which clears the denylist entry
-    const record: PairingRecord = { pub: noisePub.toString("base64"), roles: rec.roles };
-    this.enrolled.set(nodeId, record);
-    this.persistEnrollments();
-    return record;
-  }
-
-  /* -- denylist (admin one-shots: node-revoke / node-restore) --------------- */
-
-  /** revoke: the identity can no longer register and its live link is closed.
-   *  Recovery is a fresh pairing code (re-pair) or node-restore — a revoked
-   *  node never comes back on its own. */
-  setNodeRevoked(nodeId: string, revoked: boolean): boolean {
-    const rec = this.enrolled.get(nodeId);
-    if (!rec) return false;
-    if (revoked) rec.revoked = true;
-    else delete rec.revoked;
-    this.persistEnrollments();
-    const node = this.nodes.get(nodeId);
-    if (node && node.sock !== null) {
-      const dead = node.sock;
-      node.sock = null; // offline now; the close handler sees sock !== node.sock
-      node.session = null;
-      try { dead.destroy(); } catch { /* already gone */ }
+/** handshake-replay guard with a time window and a cap (§15.5) */
+class ReplayGuard {
+  private readonly seen = new Map<string, number>();
+  constructor(
+    private readonly windowMs = LIMITS.handshakeReplayWindowMs,
+    private readonly max = LIMITS.handshakeReplayMax,
+  ) {}
+  has(key: string): boolean {
+    const exp = this.seen.get(key);
+    if (exp === undefined) return false;
+    if (exp < Date.now()) {
+      this.seen.delete(key);
+      return false;
     }
     return true;
   }
-
-  isNodeRevoked(nodeId: string): boolean {
-    return this.enrolled.get(nodeId)?.revoked === true;
-  }
-
-  /* -- node directory ------------------------------------------------------ */
-
-  persistNodes(): void {
-    const data: Record<string, unknown> = {};
-    for (const [nid, node] of this.nodes) {
-      data[nid] = {
-        roles: node.roles,
-        capabilities: node.info,
-        peer: node.peer,
-        lastSeen: node.lastSeen,
-      };
+  add(key: string): void {
+    const now = Date.now();
+    if (this.seen.size >= this.max) {
+      for (const [k, exp] of this.seen) if (exp < now) this.seen.delete(k);
+      if (this.seen.size >= this.max) {
+        const oldest = this.seen.keys().next().value;
+        if (oldest !== undefined) this.seen.delete(oldest);
+      }
     }
-    mkdirSync(raoStateDir(), { recursive: true });
-    writeFileSync(registryNodesPath(), JSON.stringify(data, null, 2));
+    this.seen.set(key, now + this.windowMs);
+  }
+}
+
+class RegisterError extends Error {
+  constructor(readonly code: ErrorCodeValue, message: string) {
+    super(message);
+  }
+}
+
+/** deliver a final frame and close: pause, write, end, backstop destroy
+ *  (write() then destroy() can drop the frame — AGENTS.md §4) */
+function hangUp(sock: Socket, lastLine?: string): void {
+  try { sock.pause(); } catch { /* gone */ }
+  if (lastLine !== undefined) {
+    try { sock.write(lastLine); } catch { /* gone */ }
+  }
+  try { sock.end(); } catch { /* gone */ }
+  setTimeout(() => {
+    try { sock.destroy(); } catch { /* already gone */ }
+  }, 1000).unref();
+}
+
+function validRoles(roles: unknown): roles is NodeRole[] {
+  return Array.isArray(roles) && roles.length > 0 &&
+    roles.every((r) => (ROLES as readonly string[]).includes(String(r)));
+}
+
+const MAX_LEDGER_ENTRIES = 500;
+
+export interface RegistryServerOptions {
+  dataDir?: string;
+  config?: {
+    link?: Partial<ServerConfig["link"]>;
+    status?: Partial<ServerConfig["status"]>;
+    bundle?: Partial<ServerConfig["bundle"]>;
+  };
+  /** override link.bind host:port (tests) */
+  host?: string;
+  port?: number;
+  noiseStatic?: { priv: Buffer; pub: Buffer } | null;
+  maxConnections?: number;
+  maxConnectionsPerIp?: number;
+  preAuthTimeoutMs?: number;
+  confirmTimeoutMs?: number;
+  goalAcceptWaitMs?: number;
+  pingMs?: number;
+  pongTimeoutMs?: number;
+}
+
+export class RegistryServer {
+  readonly dataDir: string;
+  readonly paths: ServerPaths;
+  readonly config: ServerConfig;
+  readonly noiseStatic: { priv: Buffer; pub: Buffer } | null;
+  readonly pubB64: string;
+  readonly fingerprint: string;
+  readonly localAdminToken: string;
+  readonly audit: AuditLog;
+  readonly startedAt = Date.now();
+  readonly seenEphemerals = new ReplayGuard();
+  port = 0;
+  private readonly nodes = new Map<string, { rec: DiskNode }>();
+  private readonly bundles = new Map<string, DiskBundle>();
+  private readonly conns = new Map<string, Conn>();
+  private readonly ledger = new Map<string, LedgerEntry>();
+  private readonly pendingGoalAcks = new Map<string, PendingGoalAck>();
+  private readonly pendingAttaches = new Map<string, PendingAttach>();
+  private readonly adminReqDedupe = new Map<string, { exp: number; data: unknown }>();
+  private readonly liveSockets = new Set<Socket>();
+  private readonly perIp = new Map<string, number>();
+  private readonly maxConnections: number;
+  private readonly maxConnectionsPerIp: number;
+  private readonly preAuthTimeoutMs: number;
+  private readonly confirmTimeoutMs: number;
+  private readonly goalAcceptWaitMs: number;
+  private readonly pingMs: number;
+  private readonly pongTimeoutMs: number;
+  private server: Server | null = null;
+  private webServer: HttpServer | null = null;
+  private pingTimer: NodeJS.Timeout | null = null;
+
+  constructor(opts: RegistryServerOptions = {}) {
+    this.dataDir = opts.dataDir ?? join(raoStateDir(), "server");
+    this.paths = serverPaths(this.dataDir);
+    const base = defaultServerConfig();
+    const baseBind = opts.config?.link?.bind ?? base.link.bind;
+    const bindHost = opts.host ?? parseHost(baseBind);
+    const bindPort = opts.port ?? (() => { const p = parsePort(baseBind); return p; })();
+    this.config = {
+      link: {
+        ...base.link,
+        ...(opts.config?.link ?? {}),
+        bind: `${bindHost}:${bindPort}`,
+      },
+      status: { ...base.status, ...(opts.config?.status ?? {}) },
+      bundle: { ...base.bundle, ...(opts.config?.bundle ?? {}) },
+    };
+    mkdirSync(this.paths.dir, { recursive: true });
+    if (opts.noiseStatic) {
+      this.noiseStatic = opts.noiseStatic;
+    } else {
+      this.noiseStatic = this.loadOrCreateKey();
+    }
+    this.pubB64 = this.noiseStatic?.pub.toString("base64") ?? "";
+    this.fingerprint = this.pubB64 ? fingerprintOf(this.pubB64) : "";
+    this.localAdminToken = ensureToken(this.paths.adminToken);
+    this.audit = new AuditLog(this.paths.audit);
+    this.maxConnections = opts.maxConnections ?? this.config.link.maxConnections;
+    this.maxConnectionsPerIp = opts.maxConnectionsPerIp ?? this.config.link.maxConnectionsPerIp;
+    this.preAuthTimeoutMs = opts.preAuthTimeoutMs ?? this.config.link.preAuthTimeoutSec * 1000;
+    this.confirmTimeoutMs = opts.confirmTimeoutMs ?? LIMITS.linkConfirmTimeoutMs;
+    this.goalAcceptWaitMs = opts.goalAcceptWaitMs ?? LIMITS.goalAcceptWaitMs;
+    this.pingMs = opts.pingMs ?? LIMITS.serverPingMs;
+    this.pongTimeoutMs = opts.pongTimeoutMs ?? LIMITS.serverPongTimeoutMs;
+    for (const [nid, rec] of Object.entries(readJsonMap<DiskNode>(this.paths.nodes))) {
+      if (rec && typeof rec.pub === "string" && validRoles(rec.roles)) {
+        this.nodes.set(nid, {
+          rec: {
+            ...rec,
+            revoked: rec.revoked === true,
+            createdAt: rec.createdAt ?? 0,
+            lastSeen: rec.lastSeen ?? 0,
+          },
+        });
+      }
+    }
+    for (const [bid, rec] of Object.entries(readJsonMap<DiskBundle>(this.paths.bundles))) {
+      if (rec && typeof rec.tokenHash === "string" && validRoles(rec.roles)) {
+        this.bundles.set(bid, rec);
+      }
+    }
   }
 
-  /** directory snapshot (for list-nodes / initiator merge) */
+  private loadOrCreateKey(): { priv: Buffer; pub: Buffer } | null {
+    try {
+      const k = JSON.parse(readFileSync(this.paths.key, "utf8")) as KeyFile;
+      if (k.priv && k.pub) {
+        return { priv: Buffer.from(k.priv, "base64"), pub: Buffer.from(k.pub, "base64") };
+      }
+    } catch { /* create below */ }
+    // synchronous creation: the constructor cannot await
+    const priv = randomBytes(32);
+    const pub = x25519PublicFromPrivate(priv) as Buffer;
+    const key: KeyFile = { priv: priv.toString("base64"), pub: pub.toString("base64") };
+    writeFileSync(this.paths.key, `${JSON.stringify(key, null, 2)}\n`, { mode: 0o600 });
+    try { if (process.platform !== "win32") chmodSync(this.paths.key, 0o600); } catch { /* ignore */ }
+    return { priv, pub };
+  }
+
+  /* -- persistence -------------------------------------------------------- */
+
+  private persist(file: string, data: unknown, mode = 0o600): void {
+    // synchronous on purpose: the files are tiny, and a minted bundle or a
+    // revocation must survive a crash the moment the admin reply is sent
+    const body = `${JSON.stringify(data, null, 2)}\n`;
+    try {
+      writeFileAtomicSync(file, body, { mode });
+    } catch (err) {
+      this.audit.write("persist_error", { file, error: String(err) });
+    }
+  }
+
+  private persistNodes(): void {
+    const out: Record<string, DiskNode> = {};
+    for (const [nid, { rec }] of this.nodes) out[nid] = rec;
+    this.persist(this.paths.nodes, out);
+  }
+
+  private persistBundles(): void {
+    const out: Record<string, DiskBundle> = {};
+    for (const [bid, b] of this.bundles) out[bid] = b;
+    this.persist(this.paths.bundles, out);
+  }
+
+  /* -- directory ----------------------------------------------------------- */
+
+  /** nodes as the server knows them, with live state */
   directory(): Array<Record<string, unknown>> {
-    return [...this.nodes.entries()].map(([nid, node]) => ({
+    return [...this.nodes.entries()].map(([nid, { rec }]) => ({
       nodeId: nid,
-      roles: node.roles,
-      online: node.sock !== null,
-      peer: node.peer,
-      capabilities: node.info,
+      roles: rec.roles,
+      online: this.conns.has(nid),
+      peer: this.conns.get(nid)?.peer ?? "",
+      capabilities: rec.capabilities ?? {},
     }));
   }
 
-  /* -- node connection plumbing -------------------------------------------- */
-
-  private sendToNode(nodeId: string, obj: Record<string, unknown>): void {
-    const node = this.nodes.get(nodeId);
-    if (!node || node.sock === null) {
-      throw new Error(`node ${nodeId} not connected`);
-    }
-    const markDead = (why: unknown): never => {
-      const deadSock = node.sock;
-      node.sock = null;
-      node.session = null;
-      try { deadSock?.destroy(); } catch { /* already gone */ }
-      throw why instanceof Error ? why : new Error(String(why));
-    };
-    // socket.write() 对已关闭的对端不抛异常（返回 false + 异步 error 事件），
-    // 因此 try/catch 抓不到 EPIPE——必须显式检查 socket 状态。
-    // 写失败后由 handleConnection 的 error/close 处理器统一标记离线。
-    if (node.sock.destroyed || !node.sock.writable) {
-      markDead(new Error(`node ${nodeId} socket not writable`));
-    }
-    const payload = node.session
-      ? JSON.stringify(node.session.send(obj)) + "\n"
-      : JSON.stringify(obj) + "\n";
-    try {
-      node.sock.write(payload);
-    } catch (err) {
-      markDead(err);
-    }
+  nodesList(): Array<Record<string, unknown>> {
+    return [...this.nodes.entries()].map(([nid, { rec }]) => ({
+      nodeId: nid,
+      roles: rec.roles,
+      online: this.conns.has(nid),
+      lastSeen: rec.lastSeen,
+      revoked: rec.revoked === true,
+      createdAt: rec.createdAt,
+      remoteVersion: rec.remoteVersion ?? null,
+      pubFingerprint: fingerprintOf(rec.pub),
+      capabilities: rec.capabilities ?? {},
+    }));
   }
 
   nodeAlive(nodeId: string): boolean {
-    const node = this.nodes.get(nodeId);
-    return Boolean(node && node.sock !== null);
+    return this.conns.has(nodeId);
   }
 
-  nodeRoles(nodeId: string): Role[] | null {
-    const node = this.nodes.get(nodeId);
-    return node ? node.roles : null;
-  }
+  /* -- lifecycle ----------------------------------------------------------- */
 
-  /* -- routing (ledger-based) ------------------------------------------------ */
-
-  /** 台账写入统一入口：容量上限，超过淘汰最早条目 */
-  private ledgerPut(gid: string, entry: LedgerEntry): void {
-    this.ledger.delete(gid); // 重新派发同名 goalId 时保持插入序
-    this.ledger.set(gid, entry);
-    while (this.ledger.size > MAX_LEDGER_ENTRIES) {
-      const oldest = this.ledger.keys().next().value;
-      if (oldest === undefined) break;
-      this.ledger.delete(oldest);
-    }
-  }
-
-  private ledgerRoute(frame: WrappedMsg, fromNodeId: string): void {
-    const gid = frame.goalId ?? undefined;
-    if (!gid) return;
-    const entry = this.ledger.get(gid);
-    if (!entry) return;
-    // 只有该 goal 的执行端可以往回发帧：其他节点（哪怕也持有合法身份）
-    // 不得向别人的 goal 注入事件/回执/状态
-    if (entry.targetId !== fromNodeId) {
-      if (entry.initiatorId !== fromNodeId) {
-        console.error(
-          `[registry] dropped ${String(frame.type ?? "frame")} for goal ${gid}: ` +
-          `node ${fromNodeId} is not its executor`);
-      }
-      return; // not ours / self-dispatched: nothing to route back
-    }
-    if (frame.type === "goal_status") {
-      entry.state = String(frame.status ?? "unknown");
-      entry.lastUpdateMs = Date.now();
-    }
-    try {
-      this.sendToNode(entry.initiatorId, { ...frame, from: fromNodeId });
-    } catch {
-      // initiator link down: drop; its reconnect + route-attach recovers
-    }
-  }
-
-  private handleRoute(
-    msg: WrappedMsg,
-    fromNodeId: string,
-    send: (obj: Record<string, unknown>) => void,
-  ): void {
-    const deny = (code: string, reason: string): void => {
-      send({
-        type: "route-ack", routeAckId: msg.routeAckId, accepted: false,
-        code, reason,
-      });
-    };
-    if (msg.cmd === "route-goal") {
-      const node = this.nodes.get(fromNodeId)!;
-      if (!node.roles.includes("initiate")) {
-        return deny(ErrorCode.RoleDenied,
-          `node ${fromNodeId} lacks the initiate role`);
-      }
-      const target = String(msg.target ?? "");
-      const goal = (msg.goal ?? {}) as Record<string, unknown>;
-      const gid = String(goal.goalId ?? "");
-      if (!gid) return deny(ErrorCode.InvalidMessage, "goal.goalId required");
-      // goalId 归属：同一个 goalId 只能属于一组（发起方 → 目标）。同一组合的
-      // 重发放行；换人或换目标一律拒绝，否则台账项会被覆盖、原发起方失联。
-      const held = this.ledger.get(gid);
-      if (held && (held.initiatorId !== fromNodeId || held.targetId !== target)) {
-        return deny(ErrorCode.GoalConflict,
-          `goal ${gid} already belongs to ${held.initiatorId} → ${held.targetId}`);
-      }
-      const tNode = this.nodes.get(target);
-      if (!tNode) return deny(ErrorCode.NodeOffline, `unknown target node ${target}`);
-      if (tNode.sock === null) return deny(ErrorCode.NodeOffline, `target node ${target} offline`);
-      if (!tNode.roles.includes("execute")) {
-        return deny(ErrorCode.TargetNotExecutor,
-          `target node ${target} lacks the execute role`);
-      }
-      const provenance = Array.isArray(goal.provenance) ? goal.provenance as string[] : [];
-      if (provenance.includes(target)) {
-        return deny(ErrorCode.CycleDetected,
-          `route cycle: ${target} already in provenance ${JSON.stringify(provenance)}`);
-      }
-      const hopBudget = Number(goal.hopBudget ?? 2);
-      if (!Number.isFinite(hopBudget) || hopBudget <= 0) {
-        return deny(ErrorCode.HopBudgetExceeded, `hopBudget exhausted (${hopBudget})`);
-      }
-      const envelope = {
-        ...goal,
-        initiatorId: fromNodeId,
-        provenance: [...provenance, fromNodeId],
-        hopBudget: hopBudget - 1,
-      };
-      this.ledgerPut(gid, {
-        initiatorId: fromNodeId, targetId: target,
-        state: "dispatched", dispatchedMs: Date.now(), lastUpdateMs: Date.now(),
-      });
-      try {
-        this.sendToNode(target, { cmd: "goal", goal: envelope });
-      } catch (err) {
-        this.ledger.delete(gid);
-        return deny(ErrorCode.NodeOffline, String((err as Error).message ?? err));
-      }
-      send({
-        type: "route-ack", routeAckId: msg.routeAckId, accepted: true,
-        goalId: gid, target,
-      });
-      return;
-    }
-    if (msg.cmd === "route-steer" || msg.cmd === "route-cancel") {
-      const node = this.nodes.get(fromNodeId)!;
-      if (!node.roles.includes("initiate")) {
-        return deny(ErrorCode.RoleDenied,
-          `node ${fromNodeId} lacks the initiate role`);
-      }
-      const gid = String(msg.goalId ?? "");
-      const entry = this.ledger.get(gid);
-      if (!entry) return deny(ErrorCode.GoalNotFound, `unknown goalId ${gid}`);
-      if (entry.initiatorId !== fromNodeId) {
-        return deny(ErrorCode.RoleDenied,
-          `goal ${gid} was dispatched by ${entry.initiatorId}, not ${fromNodeId}`);
-      }
-      if (!this.nodeAlive(entry.targetId)) {
-        return deny(ErrorCode.NodeOffline, `target node ${entry.targetId} offline`);
-      }
-      const injectFrame = msg.cmd === "route-cancel"
-        ? {
-          cmd: "inject", goalId: gid,
-          payload: { type: "cancel", reason: msg.reason ?? "user requested" },
-          ack: msg.ack,
-        }
-        : { cmd: "inject", goalId: gid, payload: msg.payload ?? {}, ack: msg.ack };
-      try {
-        this.sendToNode(entry.targetId, injectFrame);
-      } catch (err) {
-        return deny(ErrorCode.NodeOffline, String((err as Error).message ?? err));
-      }
-      send({ type: "route-ack", routeAckId: msg.routeAckId, accepted: true, goalId: gid });
-      return;
-    }
-    if (msg.cmd === "route-status" || msg.cmd === "route-attach") {
-      const node = this.nodes.get(fromNodeId)!;
-      if (!node.roles.includes("initiate")) {
-        return deny(ErrorCode.RoleDenied,
-          `node ${fromNodeId} lacks the initiate role`);
-      }
-      const gid = String(msg.goalId ?? "");
-      const entry = this.ledger.get(gid);
-      if (!entry) return deny(ErrorCode.GoalNotFound, `unknown goalId ${gid}`);
-      if (entry.initiatorId !== fromNodeId) {
-        return deny(ErrorCode.RoleDenied,
-          `goal ${gid} was dispatched by ${entry.initiatorId}, not ${fromNodeId}`);
-      }
-      if (!this.nodeAlive(entry.targetId)) {
-        return deny(ErrorCode.NodeOffline, `target node ${entry.targetId} offline`);
-      }
-      const target = entry.targetId;
-      try {
-        if (msg.cmd === "route-status") {
-          this.sendToNode(target, { cmd: "status", goalId: gid });
-        } else {
-          this.sendToNode(target, { cmd: "attach", goalId: gid });
-        }
-      } catch (err) {
-        return deny(ErrorCode.NodeOffline, String((err as Error).message ?? err));
-      }
-      send({ type: "route-ack", routeAckId: msg.routeAckId, accepted: true, goalId: gid });
-      return;
-    }
-    if (msg.cmd === "list-nodes") {
-      send({
-        type: "node-list", routeAckId: msg.routeAckId,
-        nodes: this.directory(),
-      });
-      return;
-    }
-    send({
-      type: "error",
-      message: `unknown route cmd ${JSON.stringify(msg.cmd)}`,
-    });
-  }
-
-  /* -- lifecycle / connection handling -------------------------------------- */
-
-  start(port?: number): Promise<number> {
-    const p = port ?? this.port;
-    return new Promise((resolve, reject) => {
-      const server = createServer((sock) => {
-        this.handleConnection(sock);
-      });
-      server.on("error", reject);
-      server.listen(p, "0.0.0.0", () => {
-        const addr = server.address() as { port: number };
-        this.server = server;
-        resolve(addr.port);
+  async start(portOverride?: number): Promise<number> {
+    const wantPort = portOverride ?? parsePort(this.config.link.bind);
+    const host = parseHost(this.config.link.bind);
+    this.server = createServer((sock) => this.handleConnection(sock));
+    await new Promise<void>((resolve, reject) => {
+      const s = this.server!;
+      s.once("error", reject);
+      s.listen({ host, port: wantPort }, () => {
+        s.off("error", reject);
+        resolve();
       });
     });
-  }
-
-  /** 只读状态页数据源（节点目录 + goal 台账；不含 goal 明文内容） */
-  webStatus(): Record<string, unknown> {
-    return {
-      generatedMs: Date.now(),
-      registryVersion: RAO_VERSION,
-      nodes: this.directory(),
-      goals: [...this.ledger.entries()].map(([goalId, e]) => ({
-        goalId,
-        initiatorId: e.initiatorId,
-        targetId: e.targetId,
-        state: e.state,
-        dispatchedMs: e.dispatchedMs,
-        lastUpdateMs: e.lastUpdateMs,
-      })),
-    };
-  }
-
-  /** 只读状态页（默认绑 127.0.0.1；bindPublic 才绑 0.0.0.0） */
-  startWeb(port: number, bindPublic = false): Promise<number> {
-    const http = createHttpServer((req, res) => {
-      res.setHeader("Content-Type", "application/json; charset=utf-8");
-      res.setHeader("Cache-Control", "no-store");
-      const url = (req.url ?? "/").split("?")[0];
-      if (url === "/status") {
-        res.end(JSON.stringify(this.webStatus()));
-        return;
-      }
-      res.setHeader("Content-Type", "text/html; charset=utf-8");
-      res.end(webPageHtml());
+    const addr = this.server.address();
+    this.port = typeof addr === "object" && addr ? addr.port : wantPort;
+    if (this.config.status.enable) {
+      const [wh, wp] = splitHostPort(this.config.status.bind);
+      void this.startWeb(wp, wh === "0.0.0.0", wh).catch(() => { /* status page optional */ });
+    }
+    this.pingTimer = setInterval(() => this.heartbeatTick(), this.pingMs);
+    this.pingTimer.unref?.();
+    this.audit.write("server_started", {
+      version: RAO_VERSION, linkVersion: LINK_VERSION,
+      bind: `${host}:${this.port}`, fingerprint: this.fingerprint,
     });
-    this.webServer = http;
-    return new Promise((resolve, reject) => {
-      http.once("error", reject);
-      http.listen(port, bindPublic ? "0.0.0.0" : "127.0.0.1", () => {
-        resolve((http.address() as { port: number }).port);
-      });
-    });
+    return this.port;
   }
 
   stop(): void {
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    this.pingTimer = null;
+    for (const conn of this.conns.values()) {
+      try { conn.sock.destroy(); } catch { /* gone */ }
+    }
+    this.conns.clear();
+    for (const t of this.pendingGoalAcks.values()) clearTimeout(t.timer);
+    this.pendingGoalAcks.clear();
+    for (const t of this.pendingAttaches.values()) clearTimeout(t.timer);
+    this.pendingAttaches.clear();
     this.server?.close();
+    this.server = null;
     this.webServer?.close();
+    this.webServer = null;
+    this.audit.write("server_stopped", { version: RAO_VERSION });
   }
+
+  publicAddress(): string {
+    return this.config.link.publicAddress ?? `127.0.0.1:${this.port}`;
+  }
+
+  private heartbeatTick(): void {
+    const now = Date.now();
+    for (const [nid, conn] of [...this.conns]) {
+      if (now - conn.lastPongMs > this.pongTimeoutMs) {
+        this.audit.write("node_offline", { nodeId: nid, reason: "no pong" });
+        this.dropConn(conn);
+        continue;
+      }
+      conn.send({ cmd: "ping", ts: now });
+    }
+  }
+
+  private dropConn(conn: Conn): void {
+    conn.dead = true;
+    if (conn.confirmTimer) clearTimeout(conn.confirmTimer);
+    if (conn.nodeId && this.conns.get(conn.nodeId) === conn) this.conns.delete(conn.nodeId);
+    try { conn.sock.destroy(); } catch { /* gone */ }
+  }
+
+  private makeConn(sock: Socket, peer: string): Conn {
+    const conn: Conn = {
+      sock, peer, nodeId: null, roles: [], session: null, confirmed: false,
+      admin: false, sessionId: null, remoteVersion: null, caps: {},
+      lastPongMs: Date.now(), dead: false,
+      send: (obj) => {
+        if (conn.dead || sock.destroyed || sock.writableEnded) return;
+        try {
+          const line = conn.session
+            ? JSON.stringify(conn.session.send(obj))
+            : JSON.stringify(obj);
+          sock.write(`${line}\n`);
+        } catch {
+          try { sock.destroy(); } catch { /* gone */ }
+        }
+      },
+    };
+    return conn;
+  }
+
+  private reject(conn: Conn, code: ErrorCodeValue, message: string): void {
+    const line = `${JSON.stringify({ type: "error", code, message })}\n`;
+    conn.dead = true;
+    hangUp(conn.sock, line);
+  }
+
+  /* -- connections --------------------------------------------------------- */
 
   private handleConnection(sock: Socket): void {
     const peer = sock.remoteAddress ?? "?";
-    // 连接数上限：未认证连接也能耗尽文件句柄与内存，所以先于一切检查
     const ip = peerKey(peer);
     const fromIp = this.perIp.get(ip) ?? 0;
     if (this.liveSockets.size >= this.maxConnections || fromIp >= this.maxConnectionsPerIp) {
-      console.error(
-        `[registry] connection limit reached (${this.liveSockets.size} total, ` +
-        `${fromIp} from ${ip}); rejecting ${peer}`);
-      hangUp(sock, JSON.stringify({
+      this.audit.write("connection_rejected", { peer, reason: "limit", total: this.liveSockets.size, fromIp });
+      hangUp(sock, `${JSON.stringify({
         type: "error", code: ErrorCode.RateLimited, message: "too many connections",
-      }) + "\n");
+      })}\n`);
       return;
     }
     this.liveSockets.add(sock);
@@ -654,491 +714,825 @@ export class RegistryServer {
       else this.perIp.delete(ip);
     });
     sock.setNoDelay?.(true);
-    // 与 daemon 侧对齐：内核保活，避免静默死链
     sock.setKeepAlive?.(true, 10000);
-    let nodeId: string | null = null;
-    let session: NoiseSessionShape | null = null;
-    /** the server already hung up on this connection (rejected / overflowed) */
-    let dead = false;
-    const writeLine = (obj: Record<string, unknown>): void => {
-      try {
-        if (session) {
-          sock.write(JSON.stringify(session.send(obj)) + "\n");
-        } else {
-          sock.write(JSON.stringify(obj) + "\n");
-        }
-      } catch {
-        // 写失败（对端已死）：关闭本连接；状态由 close 处理器清理
-        try { sock.destroy(); } catch { /* already gone */ }
-      }
-    };
-    // 握手前超时：一次性守卫，注册成功即清除。注册之后不设任何空闲超时
-    // （AGENTS.md §4.4：安静阶段如 wait_file 会杀死桥）。
+
+    const conn = this.makeConn(sock, peer);
+    let preAuthDone = false;
+    // 握手前超时：一次性守卫，注册握手完成即清除。注册之后不设任何空闲超时
+    // （AGENTS.md §4.4）——活性的判定靠应用层 ping/pong。
     const preAuthGuard = setTimeout(() => {
-      console.error(`[registry] no register from ${peer} within ${this.preAuthTimeoutMs}ms; closing`);
-      sock.destroy();
+      if (!preAuthDone && !conn.dead) {
+        this.audit.write("connection_timeout", { peer });
+        sock.destroy();
+      }
     }, this.preAuthTimeoutMs);
-    // 按行读取带长度上限：注册前很紧（register 帧很小），注册后放宽
+    preAuthDone = false;
+
     attachLineReader(
       sock,
-      () => (nodeId === null ? LIMITS.preAuthLineMax : LIMITS.lineMax),
+      () => (conn.nodeId === null && !conn.admin ? LIMITS.preAuthLineMax : LIMITS.lineMax),
       (raw) => {
         const line = raw.trim();
-        if (!line || dead || sock.destroyed) return;
-        if (session && nodeId !== null) {
+        if (!line || conn.dead || sock.destroyed) return;
+        if (conn.admin) {
+          let msg: WrappedMsg;
+          try { msg = JSON.parse(line) as WrappedMsg; } catch { return; }
+          this.handleAdmin(conn, msg);
+          return;
+        }
+        if (conn.session && conn.nodeId !== null) {
           let frame: WrappedMsg;
-          try { frame = JSON.parse(line); } catch { return; }
+          try { frame = JSON.parse(line) as WrappedMsg; } catch { return; }
           let msg: WrappedMsg;
           try {
-            msg = JSON.parse(session.recv(frame).toString("utf8")) as WrappedMsg;
+            msg = JSON.parse(conn.session.recv(frame).toString("utf8")) as WrappedMsg;
           } catch {
-            // replay/tamper: fail-closed — drop the link
-            sock.destroy();
+            sock.destroy(); // tamper / replay: fail-closed
             return;
           }
-          if (!this.confirm(nodeId, sock, session)) return;
-          this.handleAuthenticated(msg, nodeId, writeLine, sock);
+          this.handleAuthenticated(conn, msg);
           return;
         }
         let msg: WrappedMsg;
-        try { msg = JSON.parse(line); } catch { return; }
-        if (nodeId === null) {
-          this.handleFirstLine(msg, sock, peer, writeLine, (nid, _roles, sess) => {
-            nodeId = nid;
-            session = sess;
+        try { msg = JSON.parse(line) as WrappedMsg; } catch { return; }
+        if (conn.nodeId === null) {
+          this.handleFirstLine(conn, msg, () => {
+            preAuthDone = true;
             clearTimeout(preAuthGuard);
           });
-          // handleFirstLine ends the socket for one-shots and rejections: a
-          // rejected connection must not get a second chance at registering
-          if (sock.writableEnded) dead = true;
           return;
         }
-        if (!this.confirm(nodeId, sock, null)) return;
-        this.handleAuthenticated(msg, nodeId, writeLine, sock);
+        // should not be reachable (v2 links are always noisy)
+        sock.destroy();
       },
       () => {
-        console.error(`[registry] line exceeds the limit from ${peer}; closing`);
-        hangUp(sock, JSON.stringify({
+        this.audit.write("frame_too_large", { peer, nodeId: conn.nodeId });
+        hangUp(sock, `${JSON.stringify({
           type: "error", code: ErrorCode.FrameTooLarge, message: "line too large",
-        }) + "\n");
+        })}\n`);
       },
     );
+
     sock.on("close", () => {
-      // one-shots and rejections never register: their guard would otherwise
-      // fire long after the connection is gone and log a bogus timeout
       clearTimeout(preAuthGuard);
-      if (nodeId) {
-        const node = this.nodes.get(nodeId);
-        if (node && node.sock === sock) {
-          node.sock = null; // offline, keep record
-          node.session = null;
-        }
+      if (conn.confirmTimer) clearTimeout(conn.confirmTimer);
+      if (conn.nodeId && this.conns.get(conn.nodeId) === conn) {
+        this.conns.delete(conn.nodeId);
+        this.audit.write("node_disconnected", { nodeId: conn.nodeId });
       }
     });
     sock.on("error", () => {
-      // 异步写错误（EPIPE/ECONNRESET）：立即把节点标记离线，
-      // 不等 close 事件——否则 registry 与节点状态分叉。
-      if (nodeId) {
-        const node = this.nodes.get(nodeId);
-        if (node && node.sock === sock) {
-          node.sock = null;
-          node.session = null;
-        }
+      if (conn.nodeId && this.conns.get(conn.nodeId) === conn) {
+        this.conns.delete(conn.nodeId);
       }
     });
   }
 
-  /**
-   * 注册成功 ≠ 上线。新连接要用会话密钥发过一帧合法数据帧，才成为该
-   * nodeId 的在线链路并关闭旧连接。重放的 ik1 握手能走完，但攻击者没有
-   * 会话密钥，产生不了合法数据帧，所以永远替换不了受害者的连接。
-   * 返回 false 表示这条连接不得继续处理该帧（已撤销或未知节点）。
-   */
-  private confirm(nid: string, sock: Socket, session: NoiseSessionShape | null): boolean {
-    if (this.enrolled.get(nid)?.revoked) {
-      sock.destroy(); // revoked while this link was pending or live
-      return false;
-    }
-    const node = this.nodes.get(nid);
-    if (!node) {
-      sock.destroy();
-      return false;
-    }
-    if (node.sock !== sock) {
-      if (node.sock !== null) {
-        console.error(
-          `[registry] node ${nid} resumed from ${sock.remoteAddress ?? "?"}; closing its previous link`);
-        try { node.sock.destroy(); } catch { /* stale */ }
-      }
-      node.sock = sock;
-      node.session = session;
-      node.peer = sock.remoteAddress ?? node.peer;
-      node.lastSeen = Date.now();
-      this.persistNodes();
-      void this.registryReload?.reload().catch(() => { /* registry optional */ });
-    }
-    return true;
-  }
-
-  /** admin one-shots never travel over the network:
-   *  loopback peer AND the admin token (not the enrollment token) */
-  private requireAdmin(sock: Socket, msg: WrappedMsg): void {
-    if (!isLoopbackAddress(sock.remoteAddress)) {
-      throw new Error("admin commands are only accepted from loopback");
-    }
-    if (msg.adminToken !== this.adminToken) {
-      throw new Error("admin token mismatch");
-    }
-  }
-
-  private handleAuthenticated(
-    msg: WrappedMsg,
-    nodeId: string,
-    writeLine: (obj: Record<string, unknown>) => void,
-    _sock: Socket,
-  ): void {
-    // 应用层心跳应答：daemon 每 15s 发 ping，registry 必须回 pong，
-    // 否则 daemon 会判定链路死亡并周期性重连（会打断长 goal）。
-    if (msg.cmd === "ping") {
-      writeLine({ type: "pong", ts: Date.now() });
-      const node = this.nodes.get(nodeId);
-      if (node) node.lastSeen = Date.now();
-      return;
-    }
-    if (msg.cmd && String(msg.cmd).startsWith("route-") || msg.cmd === "list-nodes") {
-      this.handleRoute(msg, nodeId, writeLine);
-      const node = this.nodes.get(nodeId);
-      if (node) node.lastSeen = Date.now();
-      return;
-    }
-    // frames with a goalId routed by the ledger (events/receipts/status/...)
-    if (msg.goalId) {
-      this.ledgerRoute(msg, nodeId);
-      const node = this.nodes.get(nodeId);
-      if (node) node.lastSeen = Date.now();
-      return;
-    }
-    const node = this.nodes.get(nodeId);
-    if (node) node.lastSeen = Date.now();
-  }
-
-  private handleFirstLine(
-    msg: WrappedMsg,
-    sock: Socket,
-    peer: string,
-    writeLine: (obj: Record<string, unknown>) => void,
-    onRegistered: (nodeId: string, roles: Role[], session: NoiseSessionShape | null) => void,
-  ): void {
-    const reject = (message: string, code?: string): void => {
-      writeLine({ type: "error", code, message });
-      // end() flushes the error frame; destroy() right after write() may drop
-      // it. The peer is unregistered, so the pre-auth guard still closes this
-      // socket if it never hangs up.
-      sock.end();
-    };
-    // one-shot control lines before any register: pairing endpoints
-    if (msg.cmd === "pair-create") {
-      // admin-only: a loopback peer holding the admin token. NOT the enrollment
-      // token — every enrolled node has that one (v1.1.9 split)
-      try {
-        this.requireAdmin(sock, msg);
-        const roles: Role[] = validRoles(msg.roles) ? msg.roles : ["execute"];
-        const made = this.createPairingCode(String(msg.nodeId ?? ""), roles);
-        writeLine({
-          type: "pair-code", code: made.code, nodeId: made.nodeId,
-          roles: made.roles, expiresMs: made.expiresMs,
-          masterVersion: RAO_VERSION,
-        });
-      } catch (err) {
-        writeLine({
-          type: "error",
-          message: String((err as Error)?.message ?? err),
-        });
-      }
-      sock.end();
-      return;
-    }
-    if (msg.cmd === "node-revoke" || msg.cmd === "node-restore") {
-      const revoke = msg.cmd === "node-revoke";
-      try {
-        this.requireAdmin(sock, msg);
-        const target = String(msg.nodeId ?? "");
-        if (!this.setNodeRevoked(target, revoke)) {
-          throw new Error(`node ${target} has no paired identity`);
-        }
-        console.error(`[registry] node ${target} ${revoke ? "revoked" : "restored"} by admin`);
-        writeLine({ type: revoke ? "revoked" : "restored", nodeId: target });
-      } catch (err) {
-        writeLine({
-          type: "error",
-          message: String((err as Error)?.message ?? err),
-        });
-      }
-      sock.end();
-      return;
-    }
-    if (msg.cmd === "pair") {
-      // device presents its locally-generated noise public key + granted roles
-      try {
-        const code = String(msg.code ?? "");
-        const nid = String(msg.nodeId ?? "");
-        const noisePub = Buffer.from(String(msg.noisePub ?? ""), "base64");
-        if (!nid || noisePub.length !== 32) {
-          throw new Error("nodeId and 32-byte noisePub required");
-        }
-        const record = this.consumePairingCode(code, nid, noisePub);
-        writeLine({
-          type: "paired", nodeId: nid, roles: record.roles,
-          masterNoisePub: (this.noiseStatic?.pub ?? Buffer.alloc(0)).toString("base64"),
-          enrollmentToken: this.enrollmentToken,
-          masterVersion: RAO_VERSION,
-        });
-      } catch (err) {
-        writeLine({
-          type: "error",
-          message: String((err as Error)?.message ?? err),
-        });
-      }
-      sock.end();
-      return;
-    }
-    // first line must be a valid register
-    if (msg.cmd !== "register" || msg.token !== this.enrollmentToken) {
-      reject("register with valid token first");
-      return;
-    }
-    const nid = msg.nodeId as string | undefined;
-    if (!nid) {
-      reject("nodeId required");
-      return;
-    }
-    const claimed = validRoles(msg.roles) ? msg.roles : ["execute" as Role];
-    const enrolled = this.enrolled.get(nid);
-    if (enrolled?.revoked) {
-      // denylist: a revoked identity stays out until it is re-paired or restored
-      reject(`node ${nid} is revoked; re-pair to re-enroll`, ErrorCode.NodeRevoked);
-      return;
-    }
-
-    let session: NoiseSessionShape | null = null;
-    let roles: Role[];
-    if (msg.sec === "noise-ik-v1") {
-      // secure register: identity binding + server-authoritative roles
-      if (!enrolled) {
-        reject(`node ${nid} has no paired noise identity; pair first`);
+  private handleFirstLine(conn: Conn, msg: WrappedMsg, markRegistered: () => void): void {
+    // local-admin: loopback + local-admin.token, then plaintext admin frames
+    if (msg.cmd === "local-admin") {
+      if (!isLoopbackAddress(conn.sock.remoteAddress) ||
+          !tokenEquals(String(msg.token ?? ""), this.localAdminToken)) {
+        this.audit.write("local_admin_denied", { peer: conn.peer });
+        this.reject(conn, ErrorCode.RoleDenied, "local-admin is only accepted from loopback with the local token");
         return;
       }
-      if (!this.noiseStatic) {
-        reject("registry has no noise static key configured");
-        return;
-      }
-      try {
-        const res = noiseResponderHandshake(
-          this.noiseStatic,
-          `rao-node-link|v1|${nid}`,
-          msg as unknown as Record<string, unknown>,
-          this.seenEphemerals,
-          Buffer.from(JSON.stringify({
-            registered: true, masterVersion: RAO_VERSION,
-          })),
-        );
-        if (!res.initiatorStaticPub.equals(Buffer.from(enrolled.pub, "base64"))) {
-          throw new NoiseError("initiator identity mismatch");
-        }
-        // capabilities arrive ENCRYPTED (res.payload) — msg.pl is ciphertext
-        let capabilities: Record<string, unknown> = {};
-        try {
-          capabilities = JSON.parse(res.payload.toString("utf8"));
-        } catch { /* empty/legacy payload tolerated */ }
-        session = noiseSplit(res.hs, false);
-        // 服务端权威：授权只认配对登记的角色位。claimed 是节点自报，
-        // 不构成授权依据；仅当二者不一致时告警（旧版 node-key.json
-        // 可能没有 roles 字段，不能因元数据漂移拒绝注册）。
-        roles = enrolled.roles;
-        if (JSON.stringify(claimed) !== JSON.stringify(roles)) {
-          console.error(
-            `[registry] node ${nid} claimed roles ${JSON.stringify(claimed)}, using enrolled ${JSON.stringify(roles)}`,
-          );
-        }
-        const reply = res.reply as Record<string, unknown>;
-        reply.type = "registered";
-        reply.nodeId = nid;
-        reply.roles = roles;
-        writeLine(reply);
-      } catch (err) {
-        reject(`noise handshake failed: ${String((err as Error)?.message ?? err)}`);
-        return;
-      }
-    } else {
-      // plain register: never may claim a paired identity or the initiate role
-      if (enrolled) {
-        reject(`node ${nid} has a paired noise identity; register via noise-ik-v1`);
-        return;
-      }
-      if (claimed.includes("initiate")) {
-        reject("the initiate role requires a paired identity (noise-ik-v1)");
-        return;
-      }
-      roles = ["execute"];
-      writeLine({
-        type: "registered", nodeId: nid, roles, masterVersion: RAO_VERSION,
+      conn.admin = true;
+      conn.confirmed = true;
+      markRegistered();
+      return;
+    }
+    if (msg.cmd !== "register") {
+      this.reject(conn, ErrorCode.InvalidMessage, "register first");
+      return;
+    }
+    // v2 only: v1 nodes (noise-ik-v1, no link field) get a stable refusal
+    if (msg.link !== LINK_VERSION || msg.sec !== "noise-ik-v2") {
+      const nodeId = typeof msg.nodeId === "string" ? msg.nodeId.slice(0, 64) : "?";
+      this.audit.write("register_rejected", {
+        nodeId, code: ErrorCode.LinkVersionUnsupported,
+        link: msg.link ?? null, sec: msg.sec ?? null,
       });
+      this.reject(conn, ErrorCode.LinkVersionUnsupported,
+        `rao-link/${LINK_VERSION} required (got link=${String(msg.link ?? "none")}, sec=${String(msg.sec ?? "none")})`);
+      return;
     }
+    const nid = typeof msg.nodeId === "string" ? msg.nodeId : "";
+    if (!NODE_ID_PATTERN.test(nid)) {
+      this.reject(conn, ErrorCode.InvalidMessage, "nodeId must match [A-Za-z0-9._-]{1,64}");
+      return;
+    }
+    if (!this.noiseStatic) {
+      this.reject(conn, ErrorCode.InternalError, "server has no static key");
+      return;
+    }
+    let reg: { roles: NodeRole[]; caps: Record<string, unknown>; sessionId: string; version: string | null } | null = null;
+    let res: { reply: { e?: string; pl?: string }; hs: unknown };
+    try {
+      res = noiseResponderHandshake(
+        this.noiseStatic,
+        `rao-node-link|v2|${nid}`,
+        msg as unknown as Record<string, unknown>,
+        this.seenEphemerals,
+        (info: { payload: Buffer; initiatorStaticPub: Buffer }) => {
+          let payload: Record<string, unknown>;
+          try {
+            payload = JSON.parse(info.payload.toString("utf8")) as Record<string, unknown>;
+          } catch {
+            throw new RegisterError(ErrorCode.JoinBundleInvalid, "registration payload is not JSON");
+          }
+          const initiatorPub = info.initiatorStaticPub.toString("base64");
+          const caps = payload.caps && typeof payload.caps === "object" && !Array.isArray(payload.caps)
+            ? payload.caps as Record<string, unknown>
+            : {};
+          const version = typeof payload.version === "string" ? payload.version.slice(0, 32) : null;
+          const now = Date.now();
+          const existing = this.nodes.get(nid)?.rec;
+          let roles: NodeRole[];
+          if (existing && !existing.revoked) {
+            // registered identity: the key must be the registered one
+            if (existing.pub !== initiatorPub) {
+              throw new RegisterError(ErrorCode.IdentityMismatch, `nodeId ${nid} is registered to another key`);
+            }
+            roles = existing.roles;
+            existing.lastSeen = now;
+            if (version) existing.remoteVersion = version;
+            if (Object.keys(caps).length) existing.capabilities = caps;
+            this.persistNodes();
+          } else {
+            // a revoked node with no bundle is turned away by name (§7.4)
+            if (existing?.revoked) {
+              const enroll = (payload.enroll as { token?: unknown } | undefined)?.token;
+              if (typeof enroll !== "string" || enroll.length < 16) {
+                throw new RegisterError(ErrorCode.NodeRevoked, `node ${nid} is revoked; re-enroll it with a fresh bundle`);
+              }
+            }
+            // first registration — or a revoked node re-enrolling: the trust
+            // is the bundle token, checked before anything changes on disk
+            const b = this.checkBundle(payload, nid, now);
+            roles = b.roles;
+            b.rec.usedAt = now; // single use
+            this.bundles.set(b.bundleId, b.rec);
+            const createdAt = existing?.createdAt ?? now;
+            this.nodes.set(nid, {
+              rec: {
+                roles, pub: initiatorPub, createdAt, lastSeen: now, revoked: false,
+                ...(version ? { remoteVersion: version } : {}),
+                ...(Object.keys(caps).length ? { capabilities: caps } : {}),
+              },
+            });
+            this.persistBundles();
+            this.persistNodes();
+            this.audit.write(existing?.revoked ? "node_reenrolled" : "node_enrolled", {
+              nodeId: nid, roles, bundleId: b.bundleId,
+            });
+          }
+          const sessionId = randomUUID();
+          reg = { roles, caps, sessionId, version };
+          return Buffer.from(JSON.stringify({
+            nodeId: nid,
+            roles,
+            serverVersion: RAO_VERSION,
+            session: sessionId,
+          }), "utf8");
+        },
+      ) as { reply: { e?: string; pl?: string }; hs: unknown };
+    } catch (err) {
+      const code: ErrorCodeValue = err instanceof RegisterError
+        ? err.code
+        : err instanceof NoiseError
+          ? ErrorCode.FingerprintMismatch
+          : ErrorCode.JoinBundleInvalid;
+      this.audit.write("register_rejected", { nodeId: nid, code, reason: String((err as Error)?.message ?? err) });
+      this.reject(conn, code, String((err as Error)?.message ?? err));
+      return;
+    }
+    if (!reg) {
+      this.reject(conn, ErrorCode.InternalError, "registration failed");
+      return;
+    }
+    const r = reg as { roles: NodeRole[]; caps: Record<string, unknown>; sessionId: string; version: string | null };
+    conn.nodeId = nid;
+    conn.roles = r.roles;
+    conn.caps = r.caps;
+    conn.session = noiseSplit(res.hs, false);
+    conn.sessionId = r.sessionId;
+    conn.remoteVersion = r.version;
+    // the handshake reply is the one plaintext frame after 'register'
+    try {
+      conn.sock.write(`${JSON.stringify({ type: "registered", ...res.reply })}\n`);
+    } catch { /* gone */ }
+    markRegistered();
+    // §6.2: the connection must confirm with an encrypted frame within 5 s
+    conn.confirmTimer = setTimeout(() => {
+      if (!conn.confirmed && !conn.dead) {
+        this.audit.write("confirm_timeout", { nodeId: nid, peer: conn.peer });
+        try { conn.sock.destroy(); } catch { /* gone */ }
+      }
+    }, this.confirmTimeoutMs);
+    conn.confirmTimer.unref?.();
+  }
 
-    // 注册成功 ≠ 上线：这条连接要发过一帧（confirm）才替换旧连接。在那之前
-    // 它只是「已认证、待确认」——不计入在线目录，也不接管旧链路。
-    const prev = this.nodes.get(nid);
-    const prevLive = prev && prev.sock !== null ? prev : null;
-    this.nodes.set(nid, {
-      info: (msg.capabilities ?? {}) as Record<string, unknown>,
-      roles,
-      lastSeen: Date.now(),
-      sock: prevLive?.sock ?? null,
-      peer: prevLive?.peer ?? peer,
-      session: prevLive?.session ?? null,
+  /** consume a bundle token from the encrypted registration payload */
+  private checkBundle(
+    payload: Record<string, unknown>, nid: string, now: number,
+  ): { bundleId: string; rec: DiskBundle; roles: NodeRole[] } {
+    const enroll = payload.enroll as { token?: unknown } | undefined;
+    const token = typeof enroll?.token === "string" ? enroll.token : "";
+    if (token.length < 16) {
+      throw new RegisterError(ErrorCode.JoinBundleInvalid, "node is not enrolled and presented no enrollment token");
+    }
+    const hash = tokenHashOf(token);
+    for (const [bundleId, rec] of this.bundles) {
+      if (rec.tokenHash !== hash) continue;
+      if (rec.nodeId !== nid) {
+        throw new RegisterError(ErrorCode.JoinBundleInvalid, "enrollment token is bound to another nodeId");
+      }
+      if (rec.usedAt !== null) {
+        throw new RegisterError(ErrorCode.JoinTokenUsed, "enrollment token was already used");
+      }
+      if (rec.exp <= now) {
+        throw new RegisterError(ErrorCode.JoinTokenExpired, "enrollment token has expired");
+      }
+      return { bundleId, rec: { ...rec }, roles: rec.roles };
+    }
+    throw new RegisterError(ErrorCode.JoinBundleInvalid, "enrollment token is unknown");
+  }
+
+  private handleAuthenticated(conn: Conn, msg: WrappedMsg): void {
+    if (!conn.confirmed) {
+      if (msg.cmd === "confirm" && typeof msg.session === "string" && msg.session === conn.sessionId) {
+        if (conn.confirmTimer) clearTimeout(conn.confirmTimer);
+        conn.confirmed = true;
+        conn.lastPongMs = Date.now();
+        const nid = conn.nodeId!;
+        const prev = this.conns.get(nid);
+        if (prev && prev !== conn) {
+          // §6.2: only now does the old link learn it was replaced
+          prev.send({ type: "replaced" });
+          try { prev.sock.end(); } catch { /* gone */ }
+          setTimeout(() => { try { prev.sock.destroy(); } catch { /* gone */ } }, 1000).unref?.();
+        }
+        this.conns.set(nid, conn);
+        const rec = this.nodes.get(nid)?.rec;
+        if (rec) {
+          rec.lastSeen = Date.now();
+          if (conn.remoteVersion) rec.remoteVersion = conn.remoteVersion;
+          if (Object.keys(conn.caps).length) rec.capabilities = conn.caps;
+          this.persistNodes();
+        }
+        conn.send({ type: "ready" });
+        this.audit.write("node_online", {
+          nodeId: nid, peer: conn.peer, version: conn.remoteVersion,
+        });
+        return;
+      }
+      // anything before a valid confirm ends the connection
+      this.audit.write("confirm_rejected", { nodeId: conn.nodeId, peer: conn.peer });
+      conn.sock.destroy();
+      return;
+    }
+    const nid = conn.nodeId;
+    if (nid) {
+      const rec = this.nodes.get(nid)?.rec;
+      if (rec) rec.lastSeen = Date.now();
+    }
+    if (msg.cmd === "ping") {
+      conn.send({ type: "pong", ts: Date.now() });
+      return;
+    }
+    if (msg.cmd === "pong") {
+      conn.lastPongMs = Date.now();
+      return;
+    }
+    if (msg.cmd === "admin") {
+      this.handleAdmin(conn, msg);
+      return;
+    }
+    if (msg.cmd === "list-nodes" || (typeof msg.cmd === "string" && msg.cmd.startsWith("route-"))) {
+      this.handleRoute(conn, msg);
+      return;
+    }
+    if (typeof msg.goalId === "string") {
+      this.ledgerRoute(msg, nid ?? "");
+      return;
+    }
+  }
+
+  /* -- admin (§6.5) -------------------------------------------------------- */
+
+  private replyAdmin(conn: Conn, adminReqId: unknown, ok: boolean, dataOrError: unknown): void {
+    if (ok) conn.send({ type: "admin-reply", adminReqId, ok: true, data: dataOrError });
+    else conn.send({ type: "admin-reply", adminReqId, ok: false, error: dataOrError });
+  }
+
+  private handleAdmin(conn: Conn, msg: WrappedMsg): void {
+    const op = String(msg.op ?? "");
+    const adminReqId = msg.adminReqId;
+    const actor = conn.admin ? "local-admin" : (conn.nodeId ?? "?");
+    const allowed = conn.admin || conn.roles.includes("admin");
+    if (!allowed) {
+      this.audit.write("admin_denied", { op, nodeId: actor, reason: "role" });
+      this.replyAdmin(conn, adminReqId, false, {
+        code: ErrorCode.RoleDenied, message: "admin role required",
+      });
+      return;
+    }
+    const params = (msg.params && typeof msg.params === "object" ? msg.params : {}) as Record<string, unknown>;
+    // bundles.create is the one non-idempotent admin op: dedupe by adminReqId
+    const dedupeKey = op === "bundles.create" && adminReqId !== undefined ? String(adminReqId) : null;
+    if (dedupeKey) {
+      const hit = this.adminReqDedupe.get(dedupeKey);
+      if (hit && hit.exp > Date.now()) {
+        this.audit.write("admin", { op, nodeId: actor, ok: true, adminReqId, deduped: true });
+        this.replyAdmin(conn, adminReqId, true, hit.data);
+        return;
+      }
+    }
+    try {
+      let data: unknown;
+      switch (op) {
+        case "overview":
+          data = {
+            version: RAO_VERSION, linkVersion: LINK_VERSION,
+            fingerprint: this.fingerprint, publicKey: this.pubB64,
+            nodes: this.nodes.size, online: this.conns.size,
+            startedAt: this.startedAt, uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
+            dataDir: this.dataDir, bind: `${parseHost(this.config.link.bind)}:${this.port}`,
+          };
+          break;
+        case "nodes.list":
+          data = { nodes: this.nodesList() };
+          break;
+        case "nodes.revoke": {
+          const nodeId = String(params.nodeId ?? "");
+          const entry = this.nodes.get(nodeId);
+          if (!entry) throw new AdminError(ErrorCode.DeviceNotFound, `no such node: ${nodeId}`);
+          entry.rec.revoked = true;
+          this.persistNodes();
+          const live = this.conns.get(nodeId);
+          if (live) {
+            live.send({ type: "revoked" });
+            this.conns.delete(nodeId);
+            live.dead = true;
+            try { live.sock.end(); } catch { /* gone */ }
+            setTimeout(() => { try { live.sock.destroy(); } catch { /* gone */ } }, 500).unref?.();
+          }
+          this.audit.write("node_revoked", { nodeId, by: actor });
+          data = { nodeId, revoked: true };
+          break;
+        }
+        case "bundles.create": {
+          const nodeId = String(params.nodeId ?? "");
+          const roles = params.roles;
+          const ttlSec = params.ttlSec === undefined ? this.config.bundle.ttlSec : Number(params.ttlSec);
+          if (!NODE_ID_PATTERN.test(nodeId)) throw new AdminError(ErrorCode.InvalidMessage, "nodeId is not valid");
+          if (!validRoles(roles)) throw new AdminError(ErrorCode.InvalidMessage, "roles must be a non-empty subset of execute, initiate, admin");
+          if (!Number.isFinite(ttlSec) || ttlSec <= 0) throw new AdminError(ErrorCode.InvalidMessage, "ttlSec must be positive");
+          const token = randomBytes(32).toString("base64url");
+          const bundleId = randomUUID();
+          const expSec = Math.floor(Date.now() / 1000 + ttlSec);
+          const built = buildBundle({
+            publicAddress: this.publicAddress(), pubB64: this.pubB64,
+            nodeId, roles, token, expSec,
+          });
+          this.bundles.set(bundleId, {
+            nodeId, roles, tokenHash: tokenHashOf(token), exp: expSec * 1000,
+            usedAt: null, createdAt: Date.now(),
+          });
+          this.persistBundles();
+          this.audit.write("bundle_created", { bundleId, nodeId, roles, by: actor });
+          data = { bundle: built.text, bundleId, nodeId, roles, exp: expSec };
+          if (dedupeKey) {
+            this.adminReqDedupe.set(dedupeKey, { exp: Date.now() + 600_000, data });
+          }
+          break;
+        }
+        case "bundles.list":
+          data = {
+            bundles: [...this.bundles.entries()].map(([bundleId, b]) => ({
+              bundleId, nodeId: b.nodeId, roles: b.roles, exp: Math.floor(b.exp / 1000),
+              used: b.usedAt !== null, usedAt: b.usedAt, createdAt: b.createdAt,
+            })),
+          };
+          break;
+        case "bundles.revoke": {
+          const bundleId = String(params.bundleId ?? "");
+          const b = this.bundles.get(bundleId);
+          if (!b) throw new AdminError(ErrorCode.InvalidMessage, `no such bundle: ${bundleId}`);
+          if (b.usedAt !== null) throw new AdminError(ErrorCode.InvalidMessage, "bundle was already used");
+          this.bundles.delete(bundleId);
+          this.persistBundles();
+          this.audit.write("bundle_revoked", { bundleId, by: actor });
+          data = { bundleId, revoked: true };
+          break;
+        }
+        case "goals.list":
+          data = {
+            goals: [...this.ledger.entries()].map(([goalId, e]) => ({
+              goalId, initiatorId: e.initiatorId, targetId: e.targetId, state: e.state,
+              dispatchedMs: e.dispatchedMs, lastUpdateMs: e.lastUpdateMs,
+            })),
+          };
+          break;
+        case "audit.tail":
+          data = { lines: this.audit.tail(Number(params.n ?? 50)) };
+          break;
+        default:
+          throw new AdminError(ErrorCode.InvalidMessage, `unknown admin op: ${op || "(none)"}`);
+      }
+      this.audit.write("admin", { op, nodeId: actor, ok: true, adminReqId: adminReqId ?? null });
+      this.replyAdmin(conn, adminReqId, true, data);
+    } catch (err) {
+      const code = err instanceof AdminError ? err.code : ErrorCode.InternalError;
+      this.audit.write("admin", { op, nodeId: actor, ok: false, error: String((err as Error)?.message ?? err) });
+      this.replyAdmin(conn, adminReqId, false, { code, message: String((err as Error)?.message ?? err) });
+    }
+  }
+
+  /* -- routing (§6.4) ------------------------------------------------------ */
+
+  private ledgerPut(gid: string, entry: LedgerEntry): void {
+    this.ledger.delete(gid);
+    this.ledger.set(gid, entry);
+    while (this.ledger.size > MAX_LEDGER_ENTRIES) {
+      const oldest = this.ledger.keys().next().value;
+      if (oldest === undefined) break;
+      this.ledger.delete(oldest);
+    }
+  }
+
+  private ack(conn: Conn, routeAckId: unknown, accepted: boolean, extra: Record<string, unknown> = {}): void {
+    conn.send({ type: "route-ack", routeAckId, accepted, ...extra });
+  }
+
+  private sendToConn(conn: Conn, frame: Record<string, unknown>): boolean {
+    if (conn.dead || conn.sock.destroyed || conn.sock.writableEnded) return false;
+    conn.send(frame);
+    return !conn.sock.destroyed;
+  }
+
+  private handleRoute(conn: Conn, msg: WrappedMsg): void {
+    const cmd = msg.cmd as string;
+    const nodeId = conn.nodeId ?? "";
+    const routeAckId = msg.routeAckId;
+    if (cmd === "list-nodes") {
+      conn.send({ type: "node-list", routeAckId, nodes: this.directory() });
+      return;
+    }
+    if (!conn.roles.includes("initiate")) {
+      this.audit.write("route_denied", { cmd, nodeId, reason: "initiate role required" });
+      this.ack(conn, routeAckId, false, { code: ErrorCode.RoleDenied, reason: "initiate role required" });
+      return;
+    }
+    if (cmd === "route-goal") {
+      const target = String(msg.target ?? "");
+      const goal = (msg.goal && typeof msg.goal === "object" ? msg.goal : null) as Record<string, unknown> | null;
+      const gid = typeof goal?.goalId === "string" ? goal.goalId : "";
+      if (!target || !goal || !gid) {
+        this.ack(conn, routeAckId, false, { code: ErrorCode.InvalidMessage, reason: "target and goal.goalId required" });
+        return;
+      }
+      const existing = this.ledger.get(gid);
+      if (existing && (existing.initiatorId !== nodeId || existing.targetId !== target)) {
+        this.audit.write("route_denied", { cmd, nodeId, goalId: gid, reason: "GOAL_CONFLICT" });
+        this.ack(conn, routeAckId, false, { code: ErrorCode.GoalConflict, reason: "goalId belongs to another initiator or target" });
+        return;
+      }
+      const targetRec = this.nodes.get(target)?.rec;
+      if (!targetRec || targetRec.revoked) {
+        this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `unknown target ${target}` });
+        return;
+      }
+      if (!targetRec.roles.includes("execute")) {
+        this.ack(conn, routeAckId, false, { code: ErrorCode.TargetNotExecutor, reason: `${target} is not an executor` });
+        return;
+      }
+      const targetConn = this.conns.get(target);
+      if (!targetConn) {
+        this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `${target} is offline` });
+        return;
+      }
+      const hop = Number(goal.hopBudget ?? 2);
+      if (!(hop > 0)) {
+        this.ack(conn, routeAckId, false, { code: ErrorCode.HopBudgetExceeded, reason: "hop budget exhausted" });
+        return;
+      }
+      const now = Date.now();
+      if (!existing) {
+        this.ledgerPut(gid, {
+          initiatorId: nodeId, targetId: target, state: "dispatched",
+          dispatchedMs: now, lastUpdateMs: now,
+        });
+      }
+      const envelope = {
+        ...goal,
+        initiatorId: nodeId,
+        provenance: [...(Array.isArray(goal.provenance) ? goal.provenance as string[] : []), nodeId],
+        hopBudget: hop - 1,
+      };
+      const prevPending = this.pendingGoalAcks.get(gid);
+      if (prevPending) {
+        // a duplicate route-goal for the same goal: the earlier caller gets
+        // "queued" and the new one waits for the executor's answer
+        clearTimeout(prevPending.timer);
+        this.pendingGoalAcks.delete(gid);
+        this.ack(prevPending.conn, prevPending.routeAckId, true, { goalId: gid, target });
+      }
+      const pending: PendingGoalAck = {
+        goalId: gid, routeAckId, conn,
+        timer: setTimeout(() => {
+          if (this.pendingGoalAcks.get(gid) === pending) {
+            this.pendingGoalAcks.delete(gid);
+            // §6.4.3: no answer in 3 s means queued, the v1 semantics
+            this.ack(conn, routeAckId, true, { goalId: gid, target });
+          }
+        }, this.goalAcceptWaitMs),
+      };
+      pending.timer.unref?.();
+      this.pendingGoalAcks.set(gid, pending);
+      if (!this.sendToConn(targetConn, { cmd: "goal", goal: envelope })) {
+        clearTimeout(pending.timer);
+        this.pendingGoalAcks.delete(gid);
+        this.ledger.delete(gid);
+        this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `${target} link write failed` });
+      }
+      return;
+    }
+    if (cmd === "route-steer" || cmd === "route-cancel") {
+      const gid = String(msg.goalId ?? "");
+      const entry = this.ledger.get(gid);
+      if (!entry) {
+        this.ack(conn, routeAckId, false, { code: ErrorCode.GoalNotFound, reason: `unknown goalId ${gid}` });
+        return;
+      }
+      if (entry.initiatorId !== nodeId) {
+        this.audit.write("route_denied", { cmd, nodeId, goalId: gid, reason: "not the initiator" });
+        this.ack(conn, routeAckId, false, { code: ErrorCode.RoleDenied, reason: "not your goal" });
+        return;
+      }
+      const targetConn = this.conns.get(entry.targetId);
+      if (!targetConn) {
+        this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `${entry.targetId} is offline` });
+        return;
+      }
+      const payload = cmd === "route-cancel"
+        ? { type: "cancel", reason: String(msg.reason ?? "user requested") }
+        : (msg.payload ?? {});
+      if (!this.sendToConn(targetConn, { cmd: "inject", goalId: gid, payload, ack: msg.ack })) {
+        this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `${entry.targetId} link write failed` });
+        return;
+      }
+      this.ack(conn, routeAckId, true, { goalId: gid, target: entry.targetId });
+      return;
+    }
+    if (cmd === "route-status") {
+      const gid = String(msg.goalId ?? "");
+      const entry = this.ledger.get(gid);
+      if (!entry) {
+        this.ack(conn, routeAckId, false, { code: ErrorCode.GoalNotFound, reason: `unknown goalId ${gid}` });
+        return;
+      }
+      if (entry.initiatorId !== nodeId && entry.targetId !== nodeId) {
+        this.ack(conn, routeAckId, false, { code: ErrorCode.RoleDenied, reason: "not your goal" });
+        return;
+      }
+      const targetConn = this.conns.get(entry.targetId);
+      if (!targetConn) {
+        this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `${entry.targetId} is offline` });
+        return;
+      }
+      if (!this.sendToConn(targetConn, { cmd: "status", goalId: gid })) {
+        this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `${entry.targetId} link write failed` });
+        return;
+      }
+      this.ack(conn, routeAckId, true, { goalId: gid, target: entry.targetId });
+      return;
+    }
+    if (cmd === "route-attach") {
+      const gid = String(msg.goalId ?? "");
+      const entry = this.ledger.get(gid);
+      if (entry && entry.initiatorId !== nodeId) {
+        this.audit.write("route_denied", { cmd, nodeId, goalId: gid, reason: "not the initiator" });
+        this.ack(conn, routeAckId, false, { code: ErrorCode.GoalConflict, reason: "goal belongs to another initiator" });
+        return;
+      }
+      const target = entry?.targetId ?? String(msg.target ?? "");
+      if (!target) {
+        this.ack(conn, routeAckId, false, { code: ErrorCode.GoalNotFound, reason: "ledger has no entry and no target given" });
+        return;
+      }
+      const targetConn = this.conns.get(target);
+      if (!targetConn) {
+        this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `${target} is offline` });
+        return;
+      }
+      if (entry) {
+        if (!this.sendToConn(targetConn, { cmd: "attach", goalId: gid })) {
+          this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `${target} link write failed` });
+          return;
+        }
+        this.ack(conn, routeAckId, true, { goalId: gid, target });
+        return;
+      }
+      // ledger lost (server restart): hold the ack until the executor's
+      // `attached` proves who initiated the goal (§6.4.4)
+      const pa: PendingAttach = {
+        goalId: gid, routeAckId, conn, fromNodeId: nodeId, target,
+        timer: setTimeout(() => {
+          if (this.pendingAttaches.get(gid) === pa) {
+            this.pendingAttaches.delete(gid);
+            this.ack(conn, routeAckId, false, {
+              code: ErrorCode.GoalNotFound, reason: "attach timeout: executor did not answer",
+            });
+          }
+        }, 5000),
+      };
+      pa.timer.unref?.();
+      this.pendingAttaches.set(gid, pa);
+      if (!this.sendToConn(targetConn, { cmd: "attach", goalId: gid })) {
+        clearTimeout(pa.timer);
+        this.pendingAttaches.delete(gid);
+        this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `${target} link write failed` });
+      }
+      return;
+    }
+    this.ack(conn, routeAckId, false, { code: ErrorCode.MethodNotFound, reason: `unknown command ${cmd}` });
+  }
+
+  /** frames coming back from an executor (or answer frames from the target) */
+  private ledgerRoute(frame: WrappedMsg, fromNodeId: string): void {
+    const gid = typeof frame.goalId === "string" ? frame.goalId : undefined;
+    if (!gid) return;
+    const now = Date.now();
+    const type = String(frame.type ?? "");
+    const entry = this.ledger.get(gid);
+
+    if (type === "attached") {
+      this.handleAttached(frame, gid, fromNodeId, now);
+      return;
+    }
+    if (type === "error") {
+      const pa = this.pendingAttaches.get(gid);
+      if (pa) {
+        clearTimeout(pa.timer);
+        this.pendingAttaches.delete(gid);
+        this.ack(pa.conn, pa.routeAckId, false, {
+          code: ErrorCode.GoalNotFound, reason: String(frame.message ?? "unknown goalId"),
+        });
+      }
+      if (entry && entry.targetId === fromNodeId) {
+        const initiator = this.conns.get(entry.initiatorId);
+        if (initiator) this.sendToConn(initiator, frame);
+      }
+      return;
+    }
+    if (!entry) return;
+    if (entry.targetId !== fromNodeId) {
+      this.audit.write("route_denied", {
+        cmd: type || "frame", nodeId: fromNodeId, goalId: gid, reason: "not the executor",
+      });
+      return;
+    }
+    entry.lastUpdateMs = now;
+    if (type === "goal_accepted") {
+      const pa = this.pendingGoalAcks.get(gid);
+      if (pa) {
+        clearTimeout(pa.timer);
+        this.pendingGoalAcks.delete(gid);
+        this.ack(pa.conn, pa.routeAckId, true, { goalId: gid, target: entry.targetId });
+      }
+      entry.state = "accepted";
+    } else if (type === "goal_rejected") {
+      const pa = this.pendingGoalAcks.get(gid);
+      if (pa) {
+        clearTimeout(pa.timer);
+        this.pendingGoalAcks.delete(gid);
+        this.ack(pa.conn, pa.routeAckId, false, {
+          code: String(frame.code ?? ErrorCode.GoalInvalid),
+          reason: String(frame.reason ?? "goal rejected by the executor"),
+        });
+      }
+      this.ledger.delete(gid);
+      this.audit.write("goal_rejected", {
+        goalId: gid, nodeId: fromNodeId, code: String(frame.code ?? ""), reason: String(frame.reason ?? ""),
+      });
+      return;
+    } else if (type === "goal_status") {
+      entry.state = String(frame.status ?? entry.state);
+    }
+    const initiator = this.conns.get(entry.initiatorId);
+    if (initiator) this.sendToConn(initiator, frame);
+  }
+
+  /** `attached` from an executor: forward, and rebuild a lost ledger entry
+   *  only when the executor's initiatorId matches the attaching node */
+  private handleAttached(frame: WrappedMsg, gid: string, fromNodeId: string, now: number): void {
+    const initiatorId = typeof frame.initiatorId === "string" ? frame.initiatorId : "";
+    const pa = this.pendingAttaches.get(gid);
+    let entry = this.ledger.get(gid);
+    if (entry) {
+      if (entry.targetId !== fromNodeId || entry.initiatorId !== initiatorId) {
+        this.audit.write("route_denied", {
+          cmd: "attached", nodeId: fromNodeId, goalId: gid, reason: "ledger entry does not match",
+        });
+        return;
+      }
+    } else if (pa) {
+      clearTimeout(pa.timer);
+      this.pendingAttaches.delete(gid);
+      if (pa.target !== fromNodeId || pa.fromNodeId !== initiatorId) {
+        this.audit.write("route_denied", {
+          cmd: "attached", nodeId: pa.fromNodeId, goalId: gid, reason: "initiator mismatch on ledger rebuild",
+        });
+        this.ack(pa.conn, pa.routeAckId, false, {
+          code: ErrorCode.GoalConflict, reason: "attached initiator does not match the attaching node",
+        });
+        return;
+      }
+      this.ledgerPut(gid, {
+        initiatorId: pa.fromNodeId, targetId: pa.target,
+        state: String(frame.status ?? "running"), dispatchedMs: now, lastUpdateMs: now,
+      });
+      this.audit.write("ledger_rebuilt", { goalId: gid, initiatorId: pa.fromNodeId, targetId: pa.target });
+      this.ack(pa.conn, pa.routeAckId, true, { goalId: gid, target: pa.target });
+      entry = this.ledger.get(gid);
+    } else {
+      return;
+    }
+    if (entry) {
+      entry.lastUpdateMs = now;
+      const initiator = this.conns.get(entry.initiatorId);
+      if (initiator) this.sendToConn(initiator, frame);
+    }
+  }
+
+  /* -- read-only status page (optional; §10.3) ---------------------------- */
+
+  webStatus(): Record<string, unknown> {
+    return {
+      registryVersion: RAO_VERSION,
+      linkVersion: LINK_VERSION,
+      fingerprint: this.fingerprint,
+      nodes: [...this.nodes.entries()].map(([nid, { rec }]) => ({
+        nodeId: nid, roles: rec.roles, online: this.conns.has(nid),
+        lastSeen: rec.lastSeen, revoked: rec.revoked === true, remoteVersion: rec.remoteVersion ?? null,
+      })),
+      goals: [...this.ledger.entries()].map(([goalId, e]) => ({ goalId, ...e })),
+    };
+  }
+
+  startWeb(port: number, bindPublic = false, host?: string): Promise<number> {
+    const http = createHttpServer((req, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      const url = (req.url ?? "/").split("?")[0];
+      if (url === "/status") {
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.end(JSON.stringify(this.webStatus()));
+        return;
+      }
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.end(webPageHtml());
     });
-    this.persistNodes();
-    onRegistered(nid, roles, session);
+    this.webServer = http;
+    return new Promise((resolve, reject) => {
+      http.once("error", reject);
+      http.listen(port, host ?? (bindPublic ? "0.0.0.0" : "127.0.0.1"), () => {
+        resolve((http.address() as { port: number }).port);
+      });
+    });
   }
 }
 
-/* ------------------------------------------------------------------------ *
- * RegistryTransport: rides the INITIATOR's own registry link.
- * ------------------------------------------------------------------------ */
-export class RegistryTransport implements Transport {
-  constructor(private readonly client: RegistryClient) {}
-
-  async openSession(
-    goalId: string,
-    device: DeviceRecord,
-    goal: import("../protocol.js").DispatchedGoal,
-  ): Promise<GoalChannel> {
-    const ch = this.client.openChannel(goalId);
-    const ack = await this.client.routeGoal(device.id, goal, goalId);
-    if (!ack.accepted) {
-      this.client.closeChannel(goalId);
-      throw new (await import("../protocol.js")).RaoError(
-        (ack.code ?? ErrorCode.NodeOffline) as never,
-        `registry route denied: ${ack.reason ?? "unknown"}`,
-      );
-    }
-    return ch;
-  }
-
-  async openResumeSession(
-    goalId: string,
-    device: DeviceRecord,
-  ): Promise<GoalChannel> {
-    const ch = this.client.openChannel(goalId);
-    await this.client.routeAttach(device.id, goalId);
-    return ch;
-  }
-
-  async steer(
-    device: DeviceRecord,
-    goalId: string,
-    payload: Record<string, unknown>,
-  ): Promise<boolean> {
-    return this.client.routeSteer(device.id, goalId, payload);
-  }
-
-  async provision(): Promise<{ checked: boolean; deployed: boolean }> {
-    return { checked: true, deployed: false }; // registry nodes self-manage
-  }
-
-  async goalEvents(
-    device: DeviceRecord,
-    goalId: string,
-  ): Promise<import("../protocol.js").RaoEvent[] | null> {
-    const snap = await this.client.routeStatus(device.id, goalId);
-    if (snap && snap.type === "goal_snapshot") {
-      return (snap.events ?? []) as import("../protocol.js").RaoEvent[];
-    }
-    return null;
+class AdminError extends Error {
+  constructor(readonly code: ErrorCodeValue, message: string) {
+    super(message);
   }
 }
 
-/* ------------------------------------------------------------------------ *
- * MultiTransport: routes per device (transport=="node" -> RegistryTransport).
- * ------------------------------------------------------------------------ */
-export class MultiTransport implements Transport {
-  constructor(
-    private readonly ssh: Transport,
-    private readonly registry: RegistryTransport | null,
-  ) {}
-
-  private forDevice(device: DeviceRecord): Transport | null {
-    if (device.transport === "node") return this.registry;
-    return this.ssh;
-  }
-
-  async openSession(
-    goalId: string,
-    device: DeviceRecord,
-    goal: import("../protocol.js").DispatchedGoal,
-  ): Promise<GoalChannel> {
-    const t = this.forDevice(device);
-    if (!t) throw new Error(`no transport for device ${device.id}`);
-    return t.openSession(goalId, device, goal);
-  }
-
-  canResume(device: DeviceRecord): boolean {
-    const t = this.forDevice(device);
-    return typeof t?.openResumeSession === "function" && t.canResume?.(device) !== false;
-  }
-
-  async openResumeSession(
-    goalId: string,
-    device: DeviceRecord,
-  ): Promise<GoalChannel> {
-    const t = this.forDevice(device);
-    if (!t?.openResumeSession || t.canResume?.(device) === false) {
-      // not a link problem: nothing is ever going to attach this goal
-      throw new (await import("../protocol.js")).RaoError(
-        ErrorCode.GoalNotFound,
-        `transport cannot re-attach goals on ${device.id}`,
-      );
-    }
-    return t.openResumeSession(goalId, device);
-  }
-
-  async provision(device: DeviceRecord): Promise<unknown> {
-    const t = this.forDevice(device);
-    return t?.provision ? t.provision(device) : { checked: false };
-  }
-
-  async steer(
-    device: DeviceRecord,
-    goalId: string,
-    payload: Record<string, unknown>,
-  ): Promise<boolean> {
-    const t = this.forDevice(device);
-    if (t?.steer) return t.steer(device, goalId, payload);
-    return false;
-  }
-
-  async goalEvents(
-    device: DeviceRecord,
-    goalId: string,
-  ): Promise<import("../protocol.js").RaoEvent[] | null> {
-    const t = this.forDevice(device);
-    if (t?.goalEvents) return t.goalEvents(device, goalId);
-    return null;
-  }
+function peerKey(addr: string): string {
+  return addr.startsWith("::ffff:") ? addr.slice(7) : addr;
 }
 
-/* ------------------------------------------------------------------------ *
- * 内联只读状态页（零依赖、无外部资源；2 秒轮询 /status）
- * 安全口径：仅元数据（节点/角色/在线/goal 路由状态），不展示 goal
- * objective/plan 明文；不含 token/公钥/私钥。
- * ------------------------------------------------------------------------ */
+function splitHostPort(bind: string): [string, number] {
+  const i = bind.lastIndexOf(":");
+  if (i < 0) return [bind || "0.0.0.0", 9700];
+  const portText = bind.slice(i + 1);
+  // port 0 is a valid request ("any free port", tests): do not turn it
+  // into the default with a truthiness fallback
+  return [bind.slice(0, i) || "0.0.0.0", /^\d+$/.test(portText) ? Number(portText) : 9700];
+}
+const parseHost = (bind: string): string => splitHostPort(bind)[0];
+const parsePort = (bind: string): number => splitHostPort(bind)[1];
+
+/** read-only status page: metadata only, never goal bodies, tokens or keys */
 export function webPageHtml(): string {
   return `<!doctype html>
 <html lang="zh">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>rao registry</title>
+<title>rao server</title>
 <style>
   body { font-family: ui-monospace, Consolas, monospace; background: #111; color: #ddd; margin: 2rem; }
   h1 { font-size: 1.2rem; color: #9cf; }
@@ -1149,42 +1543,50 @@ export function webPageHtml(): string {
   .on { color: #6c6; } .off { color: #c66; }
   .role { color: #fc6; }
   .meta { color: #777; font-size: .75rem; }
-  tr:hover { background: #1c1c1c; }
 </style>
 </head>
 <body>
-<h1>rao registry <span class="meta" id="ver"></span></h1>
-<p class="meta">只读状态页 · 每 2s 轮询 /status · 绑定地址见启动参数（默认仅本机）</p>
+<h1>rao server <span class="meta" id="ver"></span></h1>
+<p class="meta">只读状态页 · 每 2s 轮询 /status</p>
 <h2>节点 <span class="meta" id="nodeCount"></span></h2>
 <table id="nodes"><thead><tr>
-<th>nodeId</th><th>roles</th><th>在线</th><th>peer</th><th>最后活跃</th></tr></thead><tbody></tbody></table>
+<th>nodeId</th><th>roles</th><th>在线</th><th>版本</th><th>最后活跃</th></tr></thead><tbody></tbody></table>
 <h2>goal 台账 <span class="meta" id="goalCount"></span></h2>
 <table id="goals"><thead><tr>
 <th>goalId</th><th>发起者</th><th>目标</th><th>状态</th><th>派发时间</th><th>最后更新</th></tr></thead><tbody></tbody></table>
 <script>
 function fmt(ms) { return ms ? new Date(ms).toLocaleTimeString() : "-"; }
+function cell(v) { var td = document.createElement("td"); td.textContent = String(v); return td; }
 async function refresh() {
   try {
     const s = await (await fetch("/status")).json();
     document.getElementById("ver").textContent = "v" + s.registryVersion;
     const nb = document.querySelector("#nodes tbody");
-    nb.innerHTML = "";
+    nb.textContent = "";
     for (const n of s.nodes) {
-      nb.insertAdjacentHTML("beforeend",
-        "<tr><td>" + n.nodeId + "</td><td><span class='role'>[" + (n.roles||[]).join(",") + "]</span></td>"
-        + "<td class='" + (n.online ? "on" : "off") + "'>" + (n.online ? "● 在线" : "○ 离线") + "</td>"
-        + "<td>" + (n.peer || "-") + "</td><td>" + fmt(n.lastSeen) + "</td></tr>");
+      const tr = document.createElement("tr");
+      tr.appendChild(cell(n.nodeId));
+      tr.appendChild(cell((n.roles || []).join(",")));
+      tr.appendChild(cell(n.online ? "● 在线" : "○ 离线"));
+      tr.appendChild(cell(n.remoteVersion || "-"));
+      tr.appendChild(cell(fmt(n.lastSeen)));
+      nb.appendChild(tr);
     }
     document.getElementById("nodeCount").textContent = "(" + s.nodes.length + ")";
     const gb = document.querySelector("#goals tbody");
-    gb.innerHTML = "";
+    gb.textContent = "";
     for (const g of s.goals) {
-      gb.insertAdjacentHTML("beforeend",
-        "<tr><td>" + g.goalId.slice(0, 8) + "…</td><td>" + g.initiatorId + "</td><td>" + g.targetId
-        + "</td><td>" + g.state + "</td><td>" + fmt(g.dispatchedMs) + "</td><td>" + fmt(g.lastUpdateMs) + "</td></tr>");
+      const tr = document.createElement("tr");
+      tr.appendChild(cell(g.goalId));
+      tr.appendChild(cell(g.initiatorId));
+      tr.appendChild(cell(g.targetId));
+      tr.appendChild(cell(g.state));
+      tr.appendChild(cell(fmt(g.dispatchedMs)));
+      tr.appendChild(cell(fmt(g.lastUpdateMs)));
+      gb.appendChild(tr);
     }
     document.getElementById("goalCount").textContent = "(" + s.goals.length + ")";
-  } catch { /* registry unavailable */ }
+  } catch { /* server unavailable */ }
 }
 refresh();
 setInterval(refresh, 2000);

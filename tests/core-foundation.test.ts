@@ -1,17 +1,16 @@
 /**
  * v2 core foundations (DESIGN-V2 §8, §12): state layout, atomic writes, strict
  * JSON with a position in the error, redaction, `core/config.json`,
- * `core/credentials.json`, the core logger and the unified NodeLink.
+ * `core/credentials.json` and the core logger. (The node link is tested in
+ * tests/nodelink-v2.test.ts against a real server.)
  *
  * Every test runs in its own RAO_STATE_DIR (AGENTS.md §8).
  */
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
-import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   defaultConfig, defaultNodeId, loadConfig, parseConfig, saveConfig,
@@ -21,7 +20,6 @@ import {
 } from "../src/core/credentials.js";
 import { FileError, Redactor, parseJsonStrict, renameWithRetries, writeFileAtomic } from "../src/core/jsonfile.js";
 import { Logger } from "../src/core/log.js";
-import { LinkState, NodeLink, RegistryNodeInfo } from "../src/core/nodelink.js";
 import { stateDir, statePaths } from "../src/core/paths.js";
 
 let root: string;
@@ -269,173 +267,4 @@ describe("core logger", () => {
     expect(statSync(file).size).toBeLessThan(10 * 1024 * 1024);
     expect(statSync(`${file}.1`).size).toBeGreaterThan(9 * 1024 * 1024);
   });
-});
-
-/* -- NodeLink ----------------------------------------------------------------- */
-
-interface Peer {
-  sock: Socket;
-  frames: Array<Record<string, unknown>>;
-  closed: boolean;
-}
-
-/** minimal registry: answers register/ping/list-nodes, or hangs up at once */
-function fakeRegistry(mode: "answer" | "reject" = "answer"): {
-  peers: Peer[];
-  start: () => Promise<number>;
-  stop: () => Promise<void>;
-} {
-  const peers: Peer[] = [];
-  const server = createServer((sock) => {
-    const peer: Peer = { sock, frames: [], closed: false };
-    peers.push(peer);
-    sock.on("error", () => { /* dropped by the client */ });
-    sock.on("close", () => { peer.closed = true; });
-    if (mode === "reject") { sock.destroy(); return; }
-    const rl = createInterface({ input: sock, terminal: false });
-    rl.on("error", () => {});
-    rl.on("line", (raw) => {
-      let m: Record<string, unknown>;
-      try { m = JSON.parse(raw.trim()); } catch { return; }
-      peer.frames.push(m);
-      if (m.cmd === "register") {
-        sock.write(`${JSON.stringify({
-          type: "registered", nodeId: m.nodeId, roles: ["execute", "initiate"],
-        })}\n`);
-      } else if (m.cmd === "ping") {
-        sock.write('{"type":"pong"}\n');
-      } else if (m.cmd === "list-nodes") {
-        sock.write(`${JSON.stringify({
-          type: "node-list", routeAckId: m.routeAckId,
-          nodes: [{ nodeId: "n1", roles: ["initiate"], online: true, peer: "127.0.0.1", capabilities: {} }],
-        })}\n`);
-      }
-    });
-  });
-  return {
-    peers,
-    start: () => new Promise<number>((resolve) => {
-      server.listen(0, "127.0.0.1", () => resolve((server.address() as { port: number }).port));
-    }),
-    stop: () => new Promise<void>((resolve) => {
-      for (const p of peers) p.sock.destroy();
-      server.close(() => resolve());
-    }),
-  };
-}
-
-const clients: NodeLink[] = [];
-
-/** created, not started: callers attach their listeners, then call start() */
-function mkClient(port: number, opts: Partial<ConstructorParameters<typeof NodeLink>[0]> = {}): NodeLink {
-  const client = new NodeLink({
-    endpoint: `127.0.0.1:${port}`, nodeId: "n1", token: "t", heartbeatMs: 60_000, ...opts,
-  });
-  clients.push(client);
-  return client;
-}
-
-afterEach(async () => {
-  for (const c of clients.splice(0)) c.stop();
-});
-
-describe("NodeLink", () => {
-  it("emits connecting → registered → live; the server's role record is authoritative", async () => {
-    const reg = fakeRegistry();
-    const port = await reg.start();
-    try {
-      const client = mkClient(port);
-      const seen: LinkState[] = [];
-      client.on("state", (s) => seen.push(s));
-      client.start();
-      await waitUntil(() => client.linkAlive(), 3000, "live");
-      expect(seen).toEqual(["connecting", "registered", "live"]);
-      // registered with the least privilege, then granted what the server holds
-      expect(client.roles).toEqual(["execute", "initiate"]);
-      expect(client.status()).toMatchObject({
-        state: "live", nodeId: "n1", endpoint: `127.0.0.1:${port}`,
-        connects: 1, consecutiveConnectFails: 0, lastError: "",
-      });
-      client.stop();
-      expect(client.status().state).toBe("offline");
-      expect(seen[seen.length - 1]).toBe("offline");
-    } finally {
-      await reg.stop();
-    }
-  });
-
-  it("answers list-nodes and emits 'nodes' for every answer", async () => {
-    const reg = fakeRegistry();
-    const port = await reg.start();
-    try {
-      const client = mkClient(port);
-      client.start();
-      await waitUntil(() => client.linkAlive(), 3000, "live");
-      const lists: RegistryNodeInfo[][] = [];
-      client.on("nodes", (n) => lists.push(n));
-      expect(await client.listNodes()).toMatchObject([{ nodeId: "n1", online: true }]);
-      await waitUntil(() => lists.length === 1, 1000, "nodes event");
-    } finally {
-      await reg.stop();
-    }
-  });
-
-  it("redials long before the frame counter can wrap (a reused nonce reuses a keystream)", async () => {
-    const reg = fakeRegistry();
-    const port = await reg.start();
-    try {
-      // register and the first ping are frames 1 and 2; frame 5 forces the redial
-      const client = mkClient(port, { sendCounterMax: 5 });
-      client.start();
-      await waitUntil(() => client.linkAlive(), 3000, "live");
-      expect(await client.listNodes()).toHaveLength(1);
-      expect(await client.listNodes()).toHaveLength(1);
-      await client.listNodes();
-      await waitUntil(() => client.linkAlive() && client.status().connects === 2, 5000, "redialed");
-      expect(reg.peers).toHaveLength(2);
-      expect(reg.peers[0]!.closed).toBe(true);
-      expect(client.status().lastError).toBe("");
-      expect(await client.listNodes()).toHaveLength(1);
-    } finally {
-      await reg.stop();
-    }
-  }, 15000);
-
-  it("calls onUnreachable once per selfHealFails consecutive failed connects", async () => {
-    const reg = fakeRegistry("reject");
-    const port = await reg.start();
-    try {
-      let probes = 0;
-      const client = mkClient(port, { selfHealFails: 2, onUnreachable: async () => { probes++; } });
-      client.start();
-      await waitUntil(() => probes === 1, 4000, "probe after 2 failed connects");
-      const first = client.status().consecutiveConnectFails;
-      await sleep(1500);
-      // 2 more failures are needed for the next probe (backoff 500 → 1000 → 2000 ms)
-      expect(probes).toBe(1);
-      expect(first).toBeLessThan(2);
-      await waitUntil(() => probes === 2, 6000, "second probe");
-      expect(client.status()).toMatchObject({ state: "connecting" });
-      expect(client.status().lastError).not.toBe("");
-    } finally {
-      await reg.stop();
-    }
-  }, 20000);
-
-  it("a link that was up and drops is an ordinary redial — no self-heal probe", async () => {
-    const reg = fakeRegistry();
-    const port = await reg.start();
-    try {
-      let probes = 0;
-      const client = mkClient(port, { selfHealFails: 1, onUnreachable: async () => { probes++; } });
-      client.start();
-      await waitUntil(() => client.linkAlive(), 3000, "live");
-      reg.peers[0]!.sock.destroy();
-      await waitUntil(() => client.linkAlive() && client.status().connects === 2, 5000, "redialed");
-      expect(reg.peers).toHaveLength(2);
-      expect(probes).toBe(0);
-    } finally {
-      await reg.stop();
-    }
-  }, 15000);
 });

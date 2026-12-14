@@ -24,9 +24,11 @@ export interface Credentials {
   nodeId?: string;
   priv?: string;
   pub?: string;
-  roles?: string[];
+  roles?: Array<"execute" | "initiate" | "admin">;
   /** pinned server static public key */
   serverPub?: string;
+  /** one-time join bundle token, present only until the first registration */
+  enrollToken?: string;
 }
 
 /** 32 random bytes, base64url (no padding, safe in HTTP headers) */

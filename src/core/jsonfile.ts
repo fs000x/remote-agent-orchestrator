@@ -2,6 +2,7 @@
  * Small file helpers shared by the core: atomic writes that survive Windows,
  * strict JSON parsing with a position in the error, and secret redaction.
  */
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
@@ -46,6 +47,37 @@ export async function writeFileAtomic(
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => { /* best effort */ });
     throw err;
+  }
+}
+
+/** synchronous twin of writeFileAtomic for callers that cannot await
+ *  (event handlers writing small state files): tmp + rename, retrying the
+ *  Windows transients with a short blocking backoff */
+export function writeFileAtomicSync(
+  path: string,
+  data: string,
+  opts: { mode?: number; attempts?: number; delayMs?: number } = {},
+): void {
+  const attempts = opts.attempts ?? 6;
+  const delayMs = opts.delayMs ?? 40;
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.${Date.now().toString(36)}.tmp`;
+  writeFileSync(tmp, data, { encoding: "utf8", mode: opts.mode ?? 0o600 });
+  for (let i = 1; ; i++) {
+    try {
+      renameSync(tmp, path);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const transient =
+        code === "EPERM" || code === "EBUSY" || code === "EACCES" ||
+        code === "ENOTEMPTY" || code === "EEXIST";
+      if (!transient || i >= attempts) {
+        try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
+        throw err;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs * i);
+    }
   }
 }
 

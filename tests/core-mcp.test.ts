@@ -42,9 +42,12 @@ async function boot(): Promise<void> {
     server: { url: null },
     executor: { maxConcurrentGoals: 4 },
     core: { localPort: 0, mcpPort: 0, drainTimeoutSec: 1 },
-    legacy: { devicesJson: join(root, "devices.json") },
   }));
   service = await CoreService.create({ link: null, transport: executor.transport() });
+  service.registry.setNodes([
+    { id: "d1", host: "127.0.0.1", user: "u", source: "registry", transport: "node", online: true },
+    { id: "d2", host: "127.0.0.2", user: "u", source: "registry", transport: "node", online: true },
+  ]);
   api = new LocalApi({ service });
   apiPort = await api.listen(0);
   mcp = new McpHttp({ service, uiPort: apiPort, sessionIdleMs: 60_000 });
@@ -67,10 +70,6 @@ async function shutdown(): Promise<void> {
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), "rao-core-mcp-"));
   process.env.RAO_STATE_DIR = root;
-  writeFileSync(join(root, "devices.json"), JSON.stringify({
-    settings: {},
-    devices: [{ id: "d1", host: "127.0.0.1", user: "u" }, { id: "d2", host: "127.0.0.2" }],
-  }));
   executor = new Executor();
   await boot();
 });

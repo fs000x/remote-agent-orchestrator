@@ -19,8 +19,6 @@ import { LocalApi } from "../src/core/http.js";
 import { readRuntime, writeRuntime } from "../src/core/instance.js";
 import { Executor, SUCCESS, mkGoal, sleep, waitFor } from "./helpers/executor.js";
 
-const PASSWORD = "never-leave-the-core";
-
 let root: string;
 let executor: Executor;
 let service: CoreService;
@@ -36,10 +34,12 @@ async function boot(over: Record<string, unknown> = {}): Promise<void> {
     server: { url: null },
     executor: { maxConcurrentGoals: 2 },
     core: { localPort: 0, mcpPort: 0, drainTimeoutSec: 1 },
-    legacy: { devicesJson: join(root, "devices.json") },
     ...over,
   }));
   service = await CoreService.create({ link: null, transport: executor.transport() });
+  service.registry.setNodes([
+    { id: "d1", host: "127.0.0.1", user: "u", workspace: "/w", source: "registry", transport: "node", online: true },
+  ]);
   api = new LocalApi({ service, onDrain: () => { onDrainCalls++; } });
   port = await api.listen(0);
   token = service.creds.apiToken;
@@ -56,10 +56,6 @@ async function shutdown(): Promise<void> {
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), "rao-core-http-"));
   process.env.RAO_STATE_DIR = root;
-  writeFileSync(join(root, "devices.json"), JSON.stringify({
-    settings: {},
-    devices: [{ id: "d1", host: "127.0.0.1", user: "u", auth: { type: "password", password: PASSWORD } }],
-  }));
   executor = new Executor();
   onDrainCalls = 0;
   await boot();
@@ -78,7 +74,7 @@ interface Call {
 }
 
 async function call(path: string, init: Call = {}): Promise<{ status: number; json: any; text: string }> {
-  const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+  const req = () => fetch(`http://127.0.0.1:${port}${path}`, {
     method: init.method ?? "GET",
     headers: {
       authorization: `Bearer ${token}`,
@@ -87,6 +83,14 @@ async function call(path: string, init: Call = {}): Promise<{ status: number; js
     },
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
   });
+  let res: Response;
+  try {
+    res = await req();
+  } catch {
+    // undici may have pooled a keep-alive socket to a port the previous
+    // test's server used; one fresh attempt is enough
+    res = await req();
+  }
   const text = await res.text();
   let json: any = null;
   try { json = JSON.parse(text); } catch { /* not JSON */ }
@@ -251,8 +255,6 @@ describe("goals through the API", () => {
     expect(done.map((g: Record<string, unknown>) => g.goalId)).toEqual([a]);
     const byClient = (await call("/api/goals?origin=rao-run")).json.data.goals;
     expect(byClient.map((g: Record<string, unknown>) => g.goalId)).toEqual([a]);
-    // the device credential is in none of it
-    for (const g of all) expect(JSON.stringify(g)).not.toContain(PASSWORD);
   });
 
   it("steer and cancel take an operationId; a finished goal is a no-op, an unknown one a 404", async () => {
@@ -372,7 +374,7 @@ describe("config, environment, logs, devices", () => {
     const before = readFileSync(join(root, "core", "config.json"), "utf8");
     const r = await call("/api/config", { method: "PUT", body: { executor: { maxConcurrentGoals: 3 } } });
     expect(r.status).toBe(200);
-    expect(r.json.data).toMatchObject({ config: { executor: { maxConcurrentGoals: 3, agents: ["builtin"] } }, restartRequired: [] });
+    expect(r.json.data).toMatchObject({ config: { executor: { maxConcurrentGoals: 3, agents: ["builtin"] } }, restartRequired: ["executor"] });
     expect(JSON.parse(readFileSync(join(root, "core", "config.json"), "utf8")).executor.maxConcurrentGoals).toBe(3);
 
     const node = await call("/api/config", { method: "PUT", body: { node: { roles: ["execute", "initiate"] } } });
@@ -424,7 +426,7 @@ describe("config, environment, logs, devices", () => {
     expect(bad.status).toBe(400);
   });
 
-  it("logs are redacted; devices never carry their credential", async () => {
+  it("logs are redacted; devices carry no credential", async () => {
     service.log.info("token in flight", { authorization: `Bearer ${service.creds.mcpToken}` });
     await service.log.flush();
     const logs = await call("/api/logs?tail=50");
@@ -434,8 +436,7 @@ describe("config, environment, logs, devices", () => {
 
     const devices = await call("/api/devices");
     expect(devices.json.data.devices).toHaveLength(1);
-    expect(devices.json.data.devices[0]).toMatchObject({ id: "d1", authConfigured: true });
-    expect(devices.text).not.toContain(PASSWORD);
+    expect(devices.json.data.devices[0]).toMatchObject({ id: "d1", workspace: "/w" });
     expect(devices.json.data.devices[0].auth).toBeUndefined();
     expect((await call("/api/node")).json.data).toMatchObject({ name: service.cfg.node.name, roles: ["initiate"], server: { url: null } });
     expect((await call("/api/nodes")).json.data).toEqual({ nodes: [], stale: false });

@@ -72,14 +72,6 @@ const Shape = z
         drainTimeoutSec: z.number().int().min(0).default(60),
       })
       .strict()),
-    legacy: section(z
-      .object({
-        /** v1 → v2 transition, P1 only — gone with the SSH transport in P2.
-         *  Absolute path of a v1 `config/devices.json` holding the SSH
-         *  devices and the transportMode / rdaDir settings. */
-        devicesJson: z.string().min(1).nullable().default(null),
-      })
-      .strict()),
   })
   .strict();
 
@@ -118,7 +110,6 @@ export function defaultConfig(): CoreConfig {
       managedBy: "none",
       drainTimeoutSec: 60,
     },
-    legacy: { devicesJson: null },
   };
 }
 

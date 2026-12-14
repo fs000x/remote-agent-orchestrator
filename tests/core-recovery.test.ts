@@ -38,16 +38,8 @@ beforeEach(async () => {
   process.env.RAO_STATE_DIR = root;
   delete process.env.RAO_MERGE_NODES;
   paths = statePaths();
-  const cfg = join(root, "devices.json");
-  writeFileSync(cfg, JSON.stringify({
-    settings: {},
-    devices: [{
-      id: "d1", host: "127.0.0.1", user: "u",
-      auth: { type: "password", password: "never-on-disk" },
-    }],
-  }));
-  registry = new DeviceRegistry(cfg);
-  await registry.reload();
+  registry = new DeviceRegistry();
+  registry.setNodes([{ id: "d1", host: "127.0.0.1", user: "u", source: "registry", transport: "node", online: true }]);
 });
 
 afterEach(() => {
@@ -114,7 +106,6 @@ describe("§15.1 dispatch-time persistence", () => {
       origin: { client: "zcode", session: "s-1" },
     });
     expect(rec(d.goalId)!.events).toEqual([]); // the stream is written at terminal
-    expect(JSON.stringify(rec(d.goalId))).not.toContain("never-on-disk");
     expect(executor.opens).toBe(1); // the record led, the session followed
 
     const run = orch.getRun(d.goalId)!;
@@ -543,13 +534,13 @@ describe("§15.5 on-disk cleanup", () => {
 describe("RunStore hardening", () => {
   it("a goalId is a file name: path traversal reads and writes nothing", async () => {
     const orch = boot(new Executor());
-    const devices = readFileSync(join(root, "devices.json"), "utf8");
-    expect(await orch.runStore.load("../../devices")).toBeNull();
-    expect(await orch.lookup("../../devices")).toBeNull();
+    writeFileSync(join(root, "secret.json"), '{"secret":"top-secret"}');
+    expect(await orch.runStore.load("../../secret")).toBeNull();
+    expect(await orch.lookup("../../secret")).toBeNull();
     expect(await orch.runStore.load("..")).toBeNull();
-    expect(await orch.runStore.loadDagSnapshot("../../devices")).toBeNull();
+    expect(await orch.runStore.loadDagSnapshot("../../secret")).toBeNull();
     await expect(orch.runStore.saveRecord("../evil", {} as GoalRecord)).rejects.toThrow(/unsafe goalId/);
-    expect(readFileSync(join(root, "devices.json"), "utf8")).toBe(devices);
+    expect(readFileSync(join(root, "secret.json"), "utf8")).toContain("top-secret");
     expect(existsSync(join(root, "evil.json"))).toBe(false);
   });
 });

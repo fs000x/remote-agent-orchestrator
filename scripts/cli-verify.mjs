@@ -33,7 +33,6 @@ const baseCfg = {
   server: { url: null },
   executor: { maxConcurrentGoals: 2 },
   core: { localPort: 0, mcpPort: 0, autoStart: true, managedBy: "none", drainTimeoutSec: 2 },
-  legacy: { devicesJson: join(state, "devices.json") },
 };
 writeFileSync(cfgPath, JSON.stringify(baseCfg));
 const env = { ...process.env, RAO_STATE_DIR: state };

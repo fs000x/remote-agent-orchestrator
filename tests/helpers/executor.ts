@@ -37,7 +37,6 @@ export class FakeChannel implements GoalChannel {
   exit_code: number | null = null;
   killed = false;
   closed = false;
-  supports_resume = true;
   private waiters: Array<{
     since: number;
     resolve: (v: [RaoEvent | null, number]) => void;

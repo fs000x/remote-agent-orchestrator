@@ -31,7 +31,7 @@ class FakeChannel implements GoalChannel {
 
   constructor(goalId: string, supportsResume: boolean) {
     this.goalId = goalId;
-    this.supports_resume = supportsResume;
+    void supportsResume; // the spawn-vs-daemon split is gone in v2
   }
 
   private waiters: Array<{
@@ -249,26 +249,11 @@ async function mkOrch(opts: {
   maxConcurrentGoals?: number;
   resumeMax?: number;
 }): Promise<Orchestrator> {
-  const cfgPath = join(dir, "devices.json");
-  await writeFile(
-    cfgPath,
-    JSON.stringify({
-      settings: {},
-      devices: [
-        {
-          id: "d1",
-          host: "127.0.0.1",
-          port: 22,
-          user: "tester",
-          maxConcurrentGoals: 2,
-          ...opts.deviceOver,
-        },
-        { id: "d2", host: "127.0.0.2", port: 22, user: "u2" },
-      ],
-    }),
-  );
-  const registry = new DeviceRegistry(cfgPath);
-  await registry.reload();
+  const registry = new DeviceRegistry();
+  registry.setNodes([
+    { id: "d1", host: "127.0.0.1", user: "tester", maxConcurrentGoals: 2, source: "registry", transport: "node", online: true, ...opts.deviceOver },
+    { id: "d2", host: "127.0.0.2", user: "u2", source: "registry", transport: "node", online: true },
+  ]);
   return new Orchestrator({
     registry,
     transport: opts.transport,
@@ -313,31 +298,6 @@ describe("orchestrator: happy paths", () => {
     const collected = await orch.collect([d.goalId]);
     expect(collected.successCount).toBe(1);
     expect(collected.failCount).toBe(0);
-  });
-
-  it("spawn mode: result event finishes the run", async () => {
-    const transport = new FakeTransport(false);
-    const orch = await mkOrch({ transport });
-    const [d] = orch.dispatch(["d1"], mkGoal());
-    const chan = await waitChannel(transport, d.goalId);
-    chan.push("started", {}, null);
-    chan.push(
-      "result",
-      {
-        status: "partial",
-        summary: "mostly ok",
-        steps: [],
-        artifacts: [],
-        assumptions: ["x"],
-        steerNotes: [],
-        metrics: { stepAttempts: 2, retries: 1, durationMs: 5 },
-      },
-      null,
-    );
-    await orch.getRun(d.goalId)!.waitTerminal(5_000);
-    const run = orch.getRun(d.goalId)!;
-    expect(run.state).toBe("done");
-    expect(run.result?.status).toBe("partial");
   });
 
   it("ask flow: ask_waiting until activity resumes", async () => {
@@ -404,19 +364,6 @@ describe("orchestrator: enforcement (sticky, fail-closed)", () => {
     expect(run.state).toBe("timeout");
     expect(run.attemptCount).toBe(3);
     expect(run.error).toContain("BUDGET_EXCEEDED");
-  });
-
-  it("spawn mode: exit without result -> failed synthesis", async () => {
-    const transport = new FakeTransport(false);
-    const orch = await mkOrch({ transport });
-    const [d] = orch.dispatch(["d1"], mkGoal());
-    const run = orch.getRun(d.goalId)!;
-    const chan = await waitChannel(transport, d.goalId);
-    chan.push("started", {}, null);
-    chan.exit_code = 1;
-    await run.waitTerminal(5_000);
-    expect(run.state).toBe("failed");
-    expect(run.result?.summary).toContain("exited (code=1)");
   });
 
   it("openSession failure with RaoError -> failed with code prefix", async () => {

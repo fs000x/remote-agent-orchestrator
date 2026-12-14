@@ -11,6 +11,9 @@
 import { z } from "zod";
 
 export const PROTOCOL_VERSION = "rao/1";
+/** node↔server link major version (DESIGN-V2 §6): its own numbering, bumped
+ *  together with PROTOCOL_VERSION on any breaking change of either */
+export const LINK_VERSION = 2;
 
 /* ------------------------------------------------------------------ *
  * Limits (single source of truth — violations return stable errors)
@@ -85,6 +88,23 @@ export const LIMITS = {
   stateMaxFiles: 2000,
   /** default wait of remote_collect over a request/response transport */
   collectDefaultWaitMs: 25_000,
+  /** rao-link/2: a registered connection must confirm within this or die */
+  linkConfirmTimeoutMs: 5_000,
+  /** redial backoff: base, cap, and the jitter fraction (0.5–1.0 of the base) */
+  linkBackoffBaseMs: 500,
+  linkBackoffCapMs: 30_000,
+  /** a link told it was replaced by a newer one with its nodeId stays away */
+  replacedBackoffMs: 600_000,
+  /** server → node heartbeat */
+  serverPingMs: 30_000,
+  serverPongTimeoutMs: 90_000,
+  /** handshake-replay guard window and size (§15.5) */
+  handshakeReplayWindowMs: 600_000,
+  handshakeReplayMax: 50_000,
+  /** route-goal waits this long for the executor's goal_accepted/rejected */
+  goalAcceptWaitMs: 3_000,
+  /** default join bundle TTL (seconds) */
+  bundleTtlSec: 86_400,
 } as const;
 
 /* ------------------------------------------------------------------ *
@@ -125,6 +145,19 @@ export const ErrorCode = {
   // registry hardening (v1.1.9)
   GoalConflict: "GOAL_CONFLICT",
   NodeRevoked: "NODE_REVOKED",
+  // v2 join, link and executor policy (DESIGN-V2 §6, §7, §9.1, §11.2)
+  JoinBundleInvalid: "JOIN_BUNDLE_INVALID",
+  JoinTokenExpired: "JOIN_TOKEN_EXPIRED",
+  JoinTokenUsed: "JOIN_TOKEN_USED",
+  FingerprintMismatch: "FINGERPRINT_MISMATCH",
+  IdentityMismatch: "IDENTITY_MISMATCH",
+  LinkVersionUnsupported: "LINK_VERSION_UNSUPPORTED",
+  InitiatorDenied: "INITIATOR_DENIED",
+  AgentBackendDenied: "AGENT_BACKEND_DENIED",
+  EnsureWorkspaceDenied: "ENSURE_WORKSPACE_DENIED",
+  WorkspaceDenied: "WORKSPACE_DENIED",
+  WorkspaceNotFound: "WORKSPACE_NOT_FOUND",
+  ExecutorRestarted: "EXECUTOR_RESTARTED",
   // v2 core: local API and lifecycle
   CoreDraining: "CORE_DRAINING",
   /** an operationId reused with different parameters (AGENTS.md §5) */
