@@ -14,10 +14,11 @@ import { RAO_VERSION } from "../version.js";
 import { loadConfig } from "./config.js";
 import { LocalApi } from "./http.js";
 import {
-  heldByCore, LoopbackListener, placeholderHandler, PortConflict, readRuntime,
+  heldByCore, LoopbackListener, PortConflict, readRuntime,
   removeRuntime, writeRuntime,
 } from "./instance.js";
 import { FileError } from "./jsonfile.js";
+import { McpHttp } from "./mcp.js";
 import { statePaths } from "./paths.js";
 import { CoreService } from "./service.js";
 
@@ -67,10 +68,12 @@ export async function runCore(opts: RunCoreOptions = {}): Promise<number> {
 
   /* -- 3. the ports are the mutex ------------------------------------------ */
   const api = new LocalApi({ service, onDrain: () => { void stop(); } });
+  const mcp = new McpHttp({ service, uiPort: null });
   let mcpHolder: LoopbackListener;
   try {
     localPort = await api.listen(localPortWanted);
-    mcpPort = (mcpHolder = await LoopbackListener.bind(placeholderHandler(), mcpPortWanted)).port;
+    mcpHolder = await LoopbackListener.bind(mcp.handler, mcpPortWanted);
+    mcpPort = mcpHolder.port;
   } catch (err) {
     await api.close();
     await service.stop();
@@ -79,8 +82,8 @@ export async function runCore(opts: RunCoreOptions = {}): Promise<number> {
       if (other) {
         const local = other.ports?.local ??
           (err.port === localPortWanted ? err.port : localPortWanted);
-        const mcp = other.ports?.mcp ?? (err.port === mcpPortWanted ? err.port : mcpPortWanted);
-        out(alreadyRunning(other.pid, local, mcp));
+        const mcpPortOfOther = other.ports?.mcp ?? (err.port === mcpPortWanted ? err.port : mcpPortWanted);
+        out(alreadyRunning(other.pid, local, mcpPortOfOther));
         return 0;
       }
       return fail(portHint(err, localPortWanted, mcpPortWanted));
@@ -88,6 +91,8 @@ export async function runCore(opts: RunCoreOptions = {}): Promise<number> {
     throw err;
   }
   service.ports = { local: localPort, mcp: mcpPort };
+  mcp.setUiPort(localPort);
+  mcp.start();
 
   /* -- 4. up, then until told to stop -------------------------------------- */
   let resolveExit!: (code: number) => void;
@@ -102,6 +107,7 @@ export async function runCore(opts: RunCoreOptions = {}): Promise<number> {
         process.stderr.write(`rao core: drain error — ${String((err as Error)?.message ?? err)}\n`);
       }
       await api.close();
+      await mcp.close();
       await mcpHolder.close();
       await removeRuntime();
       resolveExit(0);
@@ -128,6 +134,7 @@ export async function runCore(opts: RunCoreOptions = {}): Promise<number> {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
     await api.close();
+    await mcp.close();
     await mcpHolder.close();
     await service.stop();
     return fail(`cannot start — ${String((err as Error)?.message ?? err)}`);

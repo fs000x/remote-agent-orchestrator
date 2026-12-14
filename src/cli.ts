@@ -17,8 +17,10 @@ import {
   detectAgents, injectAgent, uninstallAgent, SUPPORTED_AGENTS,
 } from "./agents.js";
 import { remoteHashes } from "./provision.js";
-import { startMcp } from "./mcp/server.js";
 import { runCore } from "./core/main.js";
+import { findCore } from "./core/client.js";
+import { loadCredentials } from "./core/credentials.js";
+import { runStdioBridge } from "./mcp/bridge.js";
 import {
   RegistryServer, isLoopbackAddress, registryAdminTokenPath, registryTokenPath,
 } from "./registry/server.js";
@@ -395,6 +397,19 @@ async function cmdRevoke(
 }
 
 /* ------------------------------------------------------------------ *
+ * mcp (stdio bridge to the core, DESIGN-V2 §9.2)
+ * ------------------------------------------------------------------ */
+async function cmdMcp(): Promise<number> {
+  const core = await findCore();
+  if (!core) {
+    process.stderr.write("[rao-mcp] no rao core is running on this machine; start it with `rao start`\n");
+    return 1;
+  }
+  const creds = loadCredentials();
+  return runStdioBridge(core, creds.mcpToken);
+}
+
+/* ------------------------------------------------------------------ *
  * main
  * ------------------------------------------------------------------ */
 function parseNum(v: string): number {
@@ -508,11 +523,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 
   program
     .command("mcp")
-    .description("启动 MCP server（stdio；INITIATOR 职能）")
+    .description("MCP stdio 桥：把 stdio 转发到本机 core 的 MCP 端点（127.0.0.1:9731/mcp）；桥内不构造编排器")
+    .option("--stdio", "显式使用 stdio（默认）", false)
     .action(async () => {
-      await startMcp();
-      // stdio server runs until the client disconnects
-      await new Promise(() => { /* never */ });
+      process.exitCode = await cmdMcp();
     });
 
   await program.parseAsync(argv, { from: "user" });

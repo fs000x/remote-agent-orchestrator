@@ -520,6 +520,11 @@ export class CoreService {
       .sort((a, b) => Number(b.dispatchedMs) - Number(a.dispatchedMs));
   }
 
+  /** every goal in memory that targets a device (remote_status by deviceId) */
+  goalsForDevice(deviceId: string): Array<Record<string, unknown>> {
+    return this.orch.runsForDevice(deviceId).map((r) => r.snapshot(20));
+  }
+
   async steer(operationId: string, input: unknown): Promise<Record<string, unknown>> {
     const parsed = SteerInputSchema.parse(input);
     return this.ledger.run(operationId, parsed, async () => {

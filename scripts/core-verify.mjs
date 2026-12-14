@@ -121,6 +121,87 @@ try {
     check(statusOf(line) === 200, `[::1]:${port} is listening (${line})`);
   }
 
+  // 3a. MCP over HTTP (9731): guards, a session, the 9 tools
+  const mport = rt.ports.mcp;
+  const mcpCall = (headers, body) => fetch(`http://127.0.0.1:${mport}/mcp`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${creds.mcpToken}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      ...headers,
+    },
+    body: JSON.stringify(body),
+  });
+  const initMsg = {
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "core-verify", version: "1" } },
+  };
+  const mNoTok = await fetch(`http://127.0.0.1:${mport}/mcp`, {
+    method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify(initMsg),
+  });
+  check(mNoTok.status === 401, `MCP without a token -> 401 (${mNoTok.status})`);
+  const mLocalTok = await fetch(`http://127.0.0.1:${mport}/mcp`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${creds.apiToken}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify(initMsg),
+  });
+  check(mLocalTok.status === 401, `MCP with the local API token -> 401 (${mLocalTok.status})`);
+  const mHost = statusOf(await new Promise((resolve) => {
+    const sock = connect(mport, "127.0.0.1", () => sock.write(
+      `POST /mcp HTTP/1.1\r\nHost: evil.example:${mport}\r\nAuthorization: Bearer ${creds.mcpToken}\r\n` +
+      `Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`));
+    let buf = "";
+    sock.on("data", (c) => { buf += c; });
+    sock.on("close", () => resolve(buf.split("\r\n")[0]));
+    sock.setTimeout(3000, () => { sock.destroy(); resolve("timeout"); });
+  }));
+  check(mHost === 403, `MCP with a non-loopback Host -> 403 (${mHost})`);
+  const mInit = await mcpCall({}, initMsg);
+  const mSid = mInit.headers.get("mcp-session-id");
+  const mInitBody = await mInit.json();
+  check(mInit.status === 200 && Boolean(mSid) && mInitBody.result?.serverInfo?.name === "remote-agent-orchestrator",
+    `MCP initialize -> 200 with a session id and the server name (${mInit.status})`);
+  const mList = await mcpCall({ "mcp-session-id": mSid, "mcp-protocol-version": mInitBody.result.protocolVersion }, {
+    jsonrpc: "2.0", id: 2, method: "tools/list", params: {},
+  });
+  const mListBody = await mList.json();
+  check(mList.status === 200 && mListBody.result?.tools?.length === 9,
+    `MCP tools/list -> the 9 tools (${mListBody.result?.tools?.length})`);
+  const mStatus = await mcpCall({ "mcp-session-id": mSid, "mcp-protocol-version": mInitBody.result.protocolVersion }, {
+    jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "devices_list", arguments: {} },
+  });
+  const mStatusBody = await mStatus.json();
+  check(mStatus.status === 200 && String(mStatusBody.result?.content?.[0]?.text ?? "").includes("devices"),
+    "MCP tools/call devices_list answers through the core");
+  const mBadSid = await mcpCall({ "mcp-session-id": "00000000-0000-0000-0000-000000000000" }, initMsg);
+  check(mBadSid.status === 404, `MCP with an unknown session id -> 404 (${mBadSid.status})`);
+
+  // 3b. the stdio bridge (`rao mcp`) forwards to that endpoint
+  const bridge = spawn(process.execPath, [cli, "mcp"], {
+    env: { ...process.env, RAO_STATE_DIR: state },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let bOut = "";
+  let bErr = "";
+  bridge.stdout.on("data", (c) => { bOut += c; });
+  bridge.stderr.on("data", (c) => { bErr += c; });
+  bridge.stdin.write(`${JSON.stringify(initMsg)}\n`);
+  for (let i = 0; i < 100 && !bOut.includes("\n"); i++) await sleep(50);
+  bridge.stdin.write(`${JSON.stringify({
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "remote_status", arguments: { goalId: "ghost" } },
+  })}\n`);
+  for (let i = 0; i < 100 && bOut.split("\n").filter(Boolean).length < 2; i++) await sleep(50);
+  bridge.stdin.end();
+  const bridgeCode = await new Promise((r) => bridge.on("close", r));
+  const bridgeLines = bOut.split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } });
+  const bTool = bridgeLines.find((m) => m?.id === 2);
+  check(bridgeCode === 0 && bridgeLines.some((m) => m?.id === 1) &&
+    /no such goalId/.test(String(bTool?.result?.content?.[0]?.text ?? "")),
+    `rao mcp (stdio bridge) forwards initialize and a tool call, exits 0 on stdin close (${bridgeCode}) ${bErr.trim()}`);
+
   // 3. dispatch + receipts (no device configured: the dispatch is refused, the receipt still dedupes)
   const body = { operationId: "op-verify", deviceIds: ["ghost"], goal: { objective: "verify" } };
   const post = (b) => call("/api/goals", {
