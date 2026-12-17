@@ -48,6 +48,7 @@ export async function api<T = unknown>(path: string, opts: ApiOpts = {}): Promis
     headers: {
       authorization: `Bearer ${token}`,
       "content-type": "application/json",
+      "x-rao-client": "ui",
     },
     body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
   });

@@ -440,6 +440,8 @@ export interface RegistryServerOptions {
   goalAcceptWaitMs?: number;
   pingMs?: number;
   pongTimeoutMs?: number;
+  /** bundles.create adminReqId dedupe window (default 10 min; tests shorten) */
+  adminDedupeTtlMs?: number;
 }
 
 export class RegistryServer {
@@ -461,6 +463,8 @@ export class RegistryServer {
   private readonly pendingGoalAcks = new Map<string, PendingGoalAck>();
   private readonly pendingAttaches = new Map<string, PendingAttach>();
   private readonly adminReqDedupe = new Map<string, { exp: number; data: unknown }>();
+  private readonly adminDedupeTtlMs: number;
+  private static readonly MAX_ADMIN_DEDUPE = 1000;
   private readonly liveSockets = new Set<Socket>();
   private readonly perIp = new Map<string, number>();
   private readonly maxConnections: number;
@@ -507,6 +511,7 @@ export class RegistryServer {
     this.goalAcceptWaitMs = opts.goalAcceptWaitMs ?? LIMITS.goalAcceptWaitMs;
     this.pingMs = opts.pingMs ?? LIMITS.serverPingMs;
     this.pongTimeoutMs = opts.pongTimeoutMs ?? LIMITS.serverPongTimeoutMs;
+    this.adminDedupeTtlMs = opts.adminDedupeTtlMs ?? 600_000;
     for (const [nid, rec] of Object.entries(readJsonMap<DiskNode>(this.paths.nodes))) {
       if (rec && typeof rec.pub === "string" && validRoles(rec.roles)) {
         this.nodes.set(nid, {
@@ -585,6 +590,7 @@ export class RegistryServer {
       nodeId: nid,
       roles: rec.roles,
       online: this.conns.has(nid),
+      peer: this.conns.get(nid)?.peer ?? "",
       lastSeen: rec.lastSeen,
       revoked: rec.revoked === true,
       createdAt: rec.createdAt,
@@ -1041,6 +1047,10 @@ export class RegistryServer {
       return;
     }
     const params = (msg.params && typeof msg.params === "object" ? msg.params : {}) as Record<string, unknown>;
+    // prune expired dedupe entries on every admin op; the map must not grow
+    // forever as clients generate fresh adminReqIds
+    const nowMs = Date.now();
+    for (const [k, v] of this.adminReqDedupe) if (v.exp <= nowMs) this.adminReqDedupe.delete(k);
     // bundles.create is the one non-idempotent admin op: dedupe by adminReqId
     const dedupeKey = op === "bundles.create" && adminReqId !== undefined ? String(adminReqId) : null;
     if (dedupeKey) {
@@ -1061,6 +1071,7 @@ export class RegistryServer {
             nodes: this.nodes.size, online: this.conns.size,
             startedAt: this.startedAt, uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
             dataDir: this.dataDir, bind: `${parseHost(this.config.link.bind)}:${this.port}`,
+            publicAddress: this.publicAddress(),
           };
           break;
         case "nodes.list":
@@ -1106,7 +1117,12 @@ export class RegistryServer {
           this.audit.write("bundle_created", { bundleId, nodeId, roles, by: actor });
           data = { bundle: built.text, bundleId, nodeId, roles, exp: expSec };
           if (dedupeKey) {
-            this.adminReqDedupe.set(dedupeKey, { exp: Date.now() + 600_000, data });
+            this.adminReqDedupe.set(dedupeKey, { exp: Date.now() + this.adminDedupeTtlMs, data });
+            while (this.adminReqDedupe.size > RegistryServer.MAX_ADMIN_DEDUPE) {
+              const oldest = this.adminReqDedupe.keys().next().value;
+              if (oldest === undefined) break;
+              this.adminReqDedupe.delete(oldest);
+            }
           }
           break;
         }
@@ -1178,7 +1194,15 @@ export class RegistryServer {
     const cmd = msg.cmd as string;
     const nodeId = conn.nodeId ?? "";
     const routeAckId = msg.routeAckId;
+    // list-nodes carries the directory with host/user/workspace caps: only
+    // nodes allowed to dispatch (or administer the server via admin frames)
+    // may read it. An execute-only node gets ROLE_DENIED.
     if (cmd === "list-nodes") {
+      if (!conn.roles.includes("initiate") && !conn.roles.includes("admin")) {
+        this.audit.write("route_denied", { cmd, nodeId, reason: "initiate role required" });
+        this.ack(conn, routeAckId, false, { code: ErrorCode.RoleDenied, reason: "initiate role required" });
+        return;
+      }
       conn.send({ type: "node-list", routeAckId, nodes: this.directory() });
       return;
     }
@@ -1376,16 +1400,25 @@ export class RegistryServer {
     }
     if (type === "error") {
       const pa = this.pendingAttaches.get(gid);
-      if (pa) {
+      const paMatches = pa !== undefined && pa.target === fromNodeId;
+      const entryMatches = entry !== undefined && entry.targetId === fromNodeId;
+      // only the goal's target may fail a pending attach or forward an error;
+      // any other authenticated node must not be able to disturb an attach
+      if (paMatches) {
         clearTimeout(pa.timer);
         this.pendingAttaches.delete(gid);
         this.ack(pa.conn, pa.routeAckId, false, {
           code: ErrorCode.GoalNotFound, reason: String(frame.message ?? "unknown goalId"),
         });
       }
-      if (entry && entry.targetId === fromNodeId) {
+      if (entryMatches) {
         const initiator = this.conns.get(entry.initiatorId);
         if (initiator) this.sendToConn(initiator, frame);
+      }
+      if (!paMatches && !entryMatches) {
+        this.audit.write("route_denied", {
+          cmd: "error", nodeId: fromNodeId, goalId: gid, reason: "not the executor",
+        });
       }
       return;
     }

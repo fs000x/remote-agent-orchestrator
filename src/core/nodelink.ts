@@ -27,7 +27,7 @@
  * ends it for good.
  */
 import { connect, type Socket } from "node:net";
-import { createInterface } from "node:readline";
+import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { ErrorCode, LIMITS, RaoError, LINK_VERSION } from "../protocol.js";
 import type { GoalChannel, Transport } from "../orchestrator.js";
@@ -35,6 +35,12 @@ import type { RaoEvent } from "../protocol.js";
 import type { DeviceRecord } from "../devices.js";
 import { initiatorHandshake } from "../runtime/noise.mjs";
 import { RAO_VERSION } from "../version.js";
+import { attachLineReader } from "../wire.js";
+
+/** unguessable correlation id (128-bit random suffix; several reply
+ *  waiters are keyed by these) */
+const nextReqId = (prefix: string): string =>
+  `${prefix}-${Date.now()}-${randomBytes(16).toString("hex")}`;
 
 export interface RegistryNodeInfo {
   nodeId: string;
@@ -420,8 +426,6 @@ export class NodeLink {
           const send = (obj: Record<string, unknown>): void => {
             sock.write(JSON.stringify(this.wrap(obj)) + "\n");
           };
-          const rl = createInterface({ input: sock, terminal: false });
-          rl.on("error", () => { /* socket error below */ });
           let handshakePending: ReturnType<typeof initiatorHandshake> | null = null;
           let heartbeat: NodeJS.Timeout | null = null;
           let closed = false;
@@ -456,7 +460,7 @@ export class NodeLink {
           };
           sock.on("error", (err) => fail(`socket ${err.message}`));
           sock.on("close", () => fail("connection closed"));
-          rl.on("line", (raw) => {
+          const handleLine = (raw: string): void => {
             const line = raw.trim();
             if (!line || closed) return;
             if (handshakePending) {
@@ -518,7 +522,13 @@ export class NodeLink {
               try { msg = JSON.parse(line) as Record<string, unknown>; } catch { return; }
             }
             this.dispatchInbound(msg, fail, send);
-          });
+          };
+          attachLineReader(
+            sock,
+            () => (this.session ? LIMITS.lineMax : LIMITS.preAuthLineMax),
+            handleLine,
+            () => fail("line too long"),
+          );
           // outbound register: always Noise_IK v2 (rao-link/2)
           if (!this.noiseKey) {
             fail("no node identity (join this node first)");
@@ -729,7 +739,7 @@ export class NodeLink {
     goalId: string,
     timeoutMs = 10_000,
   ): Promise<RouteAck> {
-    const routeAckId = `rg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const routeAckId = nextReqId("rg");
     // the server adds initiatorId / provenance / hopBudget; the envelope
     // already carries a hopBudget cap
     const envelope = {
@@ -750,8 +760,8 @@ export class NodeLink {
     payload: Record<string, unknown>,
     waitAckMs = 10_000,
   ): Promise<boolean> {
-    const ack = String(payload.ack ?? `ack-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-    const routeAckId = `rs-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const ack = String(payload.ack ?? nextReqId("ack"));
+    const routeAckId = nextReqId("rs");
     const ackPromise = new Promise<Record<string, unknown> | null>((resolve) => {
       this.receiptWaiters.set(ack, resolve);
       setTimeout(() => {
@@ -773,8 +783,8 @@ export class NodeLink {
     reason: string,
     waitAckMs = 10_000,
   ): Promise<boolean> {
-    const ack = String(`ack-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-    const routeAckId = `rc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const ack = String(nextReqId("ack"));
+    const routeAckId = nextReqId("rc");
     const ackPromise = new Promise<Record<string, unknown> | null>((resolve) => {
       this.receiptWaiters.set(ack, resolve);
       setTimeout(() => {
@@ -796,7 +806,7 @@ export class NodeLink {
   ): Promise<Record<string, unknown> | null> {
     const ch = this.channels.get(goalId);
     const before = ch ? ch.inbox.length : 0;
-    const routeAckId = `rst-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const routeAckId = nextReqId("rst");
     const ack = await this.request({
       cmd: "route-status", target, goalId, routeAckId,
     }, routeAckId, timeoutMs);
@@ -816,7 +826,7 @@ export class NodeLink {
   }
 
   async routeAttach(target: string, goalId: string, timeoutMs = 15_000): Promise<void> {
-    const routeAckId = `ra-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const routeAckId = nextReqId("ra");
     const ack = await this.request({
       cmd: "route-attach", target, goalId, routeAckId,
     }, routeAckId, timeoutMs);
@@ -838,7 +848,7 @@ export class NodeLink {
     if (!this.linkAlive()) {
       return { ok: false, error: { code: ErrorCode.TransportLost, message: "node link down" } };
     }
-    const adminReqId = `adm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const adminReqId = nextReqId("adm");
     return new Promise((resolve) => {
       this.adminWaiters.set(adminReqId, (reply) => {
         if (reply.ok) resolve({ ok: true, data: reply.data });
@@ -860,7 +870,7 @@ export class NodeLink {
    *  caller must not mistake that for an empty directory) */
   async listNodes(timeoutMs = 8_000): Promise<RegistryNodeInfo[] | null> {
     this.requireLink();
-    const routeAckId = `ln-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const routeAckId = nextReqId("ln");
     return new Promise<RegistryNodeInfo[] | null>((resolve) => {
       this.listWaiters.set(routeAckId, (nodes) => resolve(nodes));
       setTimeout(() => {

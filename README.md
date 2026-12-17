@@ -9,7 +9,7 @@
 
 - 当前版本：**2.0.0**（`src/version.ts` 为唯一版本来源）
 - 运行时要求：Node.js **≥ 20.19.0**（`engines`；三平台一致）
-- 测试：**262 个用例**（单元 / 编排 / 引擎 / 链路 / 服务端 / 本地 API 与 MCP /
+- 测试：**273 个用例**（单元 / 编排 / 引擎 / 链路 / 服务端 / 本地 API 与 MCP /
   安装器 / doctor / Web 组件）+ 三个真实进程闸门
 - 许可：MIT
 - 仓库不变量（agents & contributors 必读）：[AGENTS.md](AGENTS.md)
@@ -35,7 +35,9 @@
   `execute`（本机 executor 接收并执行 goal，受执行策略约束）、
   `initiate`（可派发 goal 并接收事件）、`admin`（可经链路发管理帧管理 server）。
 - **`rao core`**：单实例常驻进程。托管本地 API（`127.0.0.1:9730`）、本地 UI
-  （`dist/web`，免 token 的静态页面，API 走 Bearer）、MCP over HTTP
+  （`dist/web`，免 token 的静态页面，API 走 Bearer；「配置」页可结构化编辑
+  executor 策略并**保存即生效**，「Server 管理」页经链路管理节点/bundle/台账/
+  审计）、MCP over HTTP
   （`127.0.0.1:9731/mcp`，独立 MCP token）与一条到 server 的加密链路。端口
   9730/9731 固定不漂移；实际端口写入 `core/runtime.json`。
 - **`rao server`**：独立部署的注册/路由/管理服务。只接受 `rao-link/2`
@@ -167,7 +169,7 @@ JSON 配置，无环境变量凭据（只有 `RAO_STATE_DIR` 可重定向状态�
 npm install                # Node ≥ 20.19.0
 npm run typecheck          # tsc --noEmit + tsc -p web/tsconfig.json
 npm run build              # tsc + 拷贝 runtime .mjs + vite build + CSP 构建检查
-npm test                   # vitest run（262 用例，含 web 组件测试；无外部网络）
+npm test                   # vitest run（273 用例，含 web 组件测试；无外部网络）
 node scripts/core-verify.mjs     # 真实 core 进程闸门（单实例、本地面守卫、MCP、桥、drain、UI 静态托管）
 node scripts/cli-verify.mjs      # CLI 生命周期、token、自动拉起、版本握手
 node scripts/cluster-verify.mjs  # server init/bundle/join/两个 core/run/硬杀恢复/revoke/audit

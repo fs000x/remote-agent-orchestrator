@@ -258,6 +258,15 @@ rao service install --at startup --account "PC\rao"
   不自动漂移；实际端口写入 `~/.rao/core/runtime.json`。`rao ui` 打开
   `http://127.0.0.1:9730/#token=<本地 API token>`（fragment 不进请求与日志），
   页面覆盖本机、节点、Goal、报告/DAG、配置、接入、日志与 Server 管理。
+  「配置」页的结构化 executor 表单保存后对运行中的 executor **立即生效**（无需
+  重启）；「接入」页粘贴 bundle 后立即接入并更新角色与链路；「Server 管理」页
+  需要本机节点有 `admin` 角色，可看概览、节点能力、bundle（签发/复制/撤销）、
+  goal 台账与审计。
+- 访问远端机器的本地 UI（本地面只监听回环，不对外暴露）：用 SSH 端口转发，例如
+  `ssh -L 9730:127.0.0.1:9730 user@host`（本机 9730 空闲时），再在浏览器打开
+  `http://127.0.0.1:9730`；token 取自目标机 `~/.rao/core/credentials.json` 的
+  `apiToken`，或先在目标机执行 `rao ui --no-open` 得到带 `#token=` 的地址。
+  也可以直接在目标机 shell 登录里执行 `rao ui`（有桌面会话时自动开浏览器）。
 - MCP over HTTP：`http://127.0.0.1:9731/mcp`，`Authorization: Bearer <mcp token>`
   （与本地 API token 不同）；`rao setup` 写入宿主配置，`rao mcp` 为 stdio 桥
   （转发到 9731，死亡时 `exit(3)`）。两端口都只接受回环 Host，且校验 Origin。

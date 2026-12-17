@@ -262,3 +262,93 @@ describe("executor: drain", () => {
     expect(JSON.parse(readFileSync(join(execDir, "g-drain.json"), "utf8")).status).toBe("cancelled");
   });
 });
+
+describe("executor: retention, lazy disk load, live reconfigure", () => {
+  it("evicts terminal goals after the limit and TTL; attach/status/dedupe fall back to disk", async () => {
+    let now = 1_000_000;
+    const policy = new ExecutorPolicy({
+      workspace: { allow: [ws], default: ws },
+      initiators: "*", agents: ["builtin"], claudeAutoApprove: false, ensureWorkspace: false,
+    }, "exec-1");
+    const ex = new Executor({
+      policy, execDir,
+      send: (f) => { if (!closed) frames.push(f); return true; },
+      terminalMax: 1,
+      terminalTtlMs: 10_000,
+      now: () => now,
+    });
+    ex.handleFrame(goal("g-1", "echo one"));
+    await waitFor(() => of("goal_status", "g-1").length === 1, 8000, "g-1 done");
+    ex.handleFrame(goal("g-2", "echo two"));
+    await waitFor(() => of("goal_status", "g-2").length === 1, 8000, "g-2 done");
+    // terminalMax=1: the older terminal goal left memory, the disk file stays
+    expect((ex as unknown as { goals: Map<string, unknown> }).goals.has("g-1")).toBe(false);
+    expect((ex as unknown as { goals: Map<string, unknown> }).goals.has("g-2")).toBe(true);
+    expect(existsSync(join(execDir, "g-1.json"))).toBe(true);
+
+    // attach lazy-loads the evicted record from disk
+    frames = [];
+    ex.handleFrame({ cmd: "attach", goalId: "g-1" });
+    expect(of("attached", "g-1")[0]).toMatchObject({ status: "success", initiatorId: "init-1" });
+    expect(of("event", "g-1").length).toBeGreaterThan(0);
+    expect(of("goal_status", "g-1")[0]).toMatchObject({ status: "success", exit: 0 });
+
+    // a duplicate goal frame after eviction never re-runs the engine
+    frames = [];
+    ex.handleFrame(goal("g-1", "echo one"));
+    expect(of("goal_accepted", "g-1")).toHaveLength(1);
+    expect(of("goal_rejected", "g-1")).toHaveLength(0);
+    await sleep(120);
+    const started = of("event", "g-1").filter((e) => (e.event as { kind: string }).kind === "started");
+    expect(started).toHaveLength(1); // replay only
+    expect(of("goal_status", "g-1")).toHaveLength(1);
+
+    // TTL expiry drops the last terminal goal; status still reads the disk
+    now += 10_001;
+    expect(ex.sweep()).toBe(1);
+    expect((ex as unknown as { goals: Map<string, unknown> }).goals.size).toBe(0);
+    frames = [];
+    ex.handleFrame({ cmd: "status", goalId: "g-2" });
+    expect(frames.find((f) => f.type === "goal_snapshot" && f.goalId === "g-2")).toMatchObject({
+      status: "success", exit: 0,
+    });
+  });
+
+  it("recover leaves terminal records on disk instead of loading them into memory", async () => {
+    const fs = require("node:fs") as typeof import("node:fs");
+    const done = JSON.stringify({
+      goalId: "g-fin", initiatorId: "i", goal: { goalId: "g-fin" },
+      status: "success", exitCode: 0, events: [], dropped: 0, startedMs: 1, finishedMs: 2,
+    });
+    fs.writeFileSync(join(execDir, "g-fin.json"), done);
+    const fresh = mk();
+    expect(await fresh.recover()).toEqual({ failed: [], unreadable: [] });
+    expect((fresh as unknown as { goals: Map<string, unknown> }).goals.size).toBe(0);
+    frames = [];
+    fresh.handleFrame({ cmd: "attach", goalId: "g-fin" });
+    expect(of("attached", "g-fin")[0]).toMatchObject({ status: "success", initiatorId: "i" });
+  });
+
+  it("reconfigure swaps the policy in a running executor without a restart", async () => {
+    const strict = new ExecutorPolicy({
+      workspace: { allow: [ws], default: ws },
+      initiators: ["only-a"], agents: ["builtin"], claudeAutoApprove: false, ensureWorkspace: false,
+    }, "exec-1");
+    const ex = new Executor({
+      policy: strict, execDir,
+      send: (f) => { if (!closed) frames.push(f); return true; },
+      terminalMax: 10,
+      terminalTtlMs: 60_000,
+    });
+    ex.handleFrame(goal("g-live", "echo live"));
+    expect(of("goal_rejected", "g-live")[0]).toMatchObject({ code: ErrorCode.InitiatorDenied });
+    const open = new ExecutorPolicy({
+      workspace: { allow: [ws], default: ws },
+      initiators: "*", agents: ["builtin"], claudeAutoApprove: false, ensureWorkspace: false,
+    }, "exec-1");
+    ex.reconfigure(open);
+    ex.handleFrame(goal("g-live", "echo live"));
+    await waitFor(() => of("goal_status", "g-live").length === 1, 8000, "reconfigured goal runs");
+    expect(of("goal_status", "g-live")[0]).toMatchObject({ status: "success", exit: 0 });
+  });
+});

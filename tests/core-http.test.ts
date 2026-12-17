@@ -374,11 +374,18 @@ describe("config, environment, logs, devices", () => {
     const before = readFileSync(join(root, "core", "config.json"), "utf8");
     const r = await call("/api/config", { method: "PUT", body: { executor: { maxConcurrentGoals: 3 } } });
     expect(r.status).toBe(200);
-    expect(r.json.data).toMatchObject({ config: { executor: { maxConcurrentGoals: 3, agents: ["builtin"] } }, restartRequired: ["executor"] });
+    expect(r.json.data).toMatchObject({ config: { executor: { maxConcurrentGoals: 3, agents: ["builtin"] } }, restartRequired: [] });
     expect(JSON.parse(readFileSync(join(root, "core", "config.json"), "utf8")).executor.maxConcurrentGoals).toBe(3);
 
     const node = await call("/api/config", { method: "PUT", body: { node: { roles: ["execute", "initiate"] } } });
     expect(node.json.data.restartRequired).toEqual(["node"]);
+
+    // RFC 7386: null deletes an object key (so executor.env overrides can be removed)
+    const envSet = await call("/api/config", { method: "PUT", body: { executor: { env: { A: "1", B: "2" } } } });
+    expect(envSet.json.data.config.executor.env).toEqual({ A: "1", B: "2" });
+    const envDel = await call("/api/config", { method: "PUT", body: { executor: { env: { A: null } } } });
+    expect(envDel.status).toBe(200);
+    expect(envDel.json.data.config.executor.env).toEqual({ B: "2" });
 
     const typo = await call("/api/config", { method: "PUT", body: { executor: { maxConcurrentGoal: 9 } } });
     expect(typo).toMatchObject({ status: 400, json: { error: { code: "INVALID_MESSAGE", message: "executor.maxConcurrentGoal: unknown key" } } });
@@ -390,6 +397,27 @@ describe("config, environment, logs, devices", () => {
     expect(before).toContain('"maxConcurrentGoals":2');
     // secrets of the config: there are none, and the tokens are not in it
     expect((await call("/api/config")).text).not.toContain(service.creds.apiToken);
+  });
+
+  it("PUT /api/config reconfigures a running executor without a restart", async () => {
+    const ws = join(root, "ws");
+    mkdirSync(ws, { recursive: true });
+    const policies: Array<{ validate: (goal: unknown, initiator: string | null) => { ok: boolean } }> = [];
+    service.executor = {
+      reconfigure: (p: { validate: (goal: unknown, initiator: string | null) => { ok: boolean } }) => { policies.push(p); },
+      flush: async () => {},
+      runningIds: () => [],
+      cancelAll: async () => {},
+    } as never;
+    const r = await call("/api/config", { method: "PUT", body: { executor: { workspace: { allow: [ws], default: ws } } } });
+    expect(r.status).toBe(200);
+    expect(r.json.data.restartRequired).toEqual([]);
+    expect(policies).toHaveLength(1);
+    const verdict = policies[0]!.validate({
+      protocol: "rao/1", goalId: "g-live", deviceId: "d1", objective: "x", agent: "builtin",
+      workspace: ws, plan: { planner: "main-agent", steps: [{ id: "s1", type: "shell", command: "echo hi" }] },
+    }, "init-1");
+    expect(verdict.ok).toBe(true);
   });
 
   it("POST /api/env/refresh stores PATH (and PATHEXT) and nothing else", async () => {

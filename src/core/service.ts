@@ -114,6 +114,11 @@ export class CoreService {
     this.transport = parts.transport;
     this.link = parts.link;
     this.executor = parts.executor;
+    // the executor built in create() closes over the initial link variable;
+    // point it at the service's current link so /api/join relinks reach it
+    if (this.executor) {
+      this.executor.setSend((frame) => this.link?.sendFrame(frame) ?? false);
+    }
     this.serverFingerprint = parts.creds.serverPub ? fingerprintOf(parts.creds.serverPub) : null;
     this.ledger = new OperationLedger({
       path: parts.paths.ledger,
@@ -248,6 +253,26 @@ export class CoreService {
       log: (level, msg, fields) => this.log[level](msg, fields),
       env,
     });
+  }
+
+  /** apply executor config changes to the running executor without a restart
+   *  (PUT /api/config and env refresh) */
+  private async applyExecutorConfig(cfg: CoreConfig): Promise<void> {
+    if (!this.executor) return;
+    let env: NodeJS.ProcessEnv | null = null;
+    try {
+      const snap = await loadEnvSnapshot(this.paths.env);
+      env = execEnvironment(snap, cfg.executor.env);
+    } catch (err) {
+      this.log.warn("env snapshot unreadable; executor uses the core's own environment", { error: String(err) });
+    }
+    const nodeId = this.link?.nodeId ?? this.creds.nodeId ?? cfg.node.name;
+    const policy = new ExecutorPolicy(cfg.executor, nodeId);
+    this.executor.reconfigure(policy, env);
+    if (policy.misconfigured) {
+      this.log.warn("executor.workspace.allow is empty: every goal this node receives will be rejected (WORKSPACE_DENIED)");
+    }
+    this.log.info("executor policy updated", { allow: cfg.executor.workspace.allow });
   }
 
   private buildLink(creds: Credentials, cfg: CoreConfig): NodeLink {
@@ -509,6 +534,10 @@ export class CoreService {
   async refreshNodes(): Promise<RegistryNodeInfo[]> {
     const link = this.link;
     if (!link) return [];
+    // list-nodes is role-gated on the server: only initiate/admin nodes may
+    // read the directory; execute-only nodes must not trigger a denied call
+    const roles = link.roles.length ? link.roles : (this.creds.roles ?? this.cfg.node.roles);
+    if (!roles.includes("initiate") && !roles.includes("admin")) return [];
     const nodes = await link.listNodes(4000);
     // null = the server did not answer: keep the last known directory
     if (nodes && link.linkAlive()) {
@@ -595,10 +624,12 @@ export class CoreService {
       throw new RaoError(ErrorCode.InvalidMessage, (err as Error).message.replace(/^<config>: invalid config — /, ""));
     }
     await saveConfig(next);
-    const restartRequired = (["node", "server", "executor", "core"] as const).filter(
-      (k) => !isDeepStrictEqual(this.cfg[k], next[k]),
+    const prev = this.cfg;
+    const restartRequired = (["node", "server", "core"] as const).filter(
+      (k) => !isDeepStrictEqual(prev[k], next[k]),
     );
     this.cfg = next;
+    if (!isDeepStrictEqual(prev.executor, next.executor)) await this.applyExecutorConfig(next);
     this.log.info("config updated", { restartRequired });
     return { config: next, restartRequired: [...restartRequired] };
   }
@@ -622,7 +653,9 @@ export class CoreService {
     if (!r.success) {
       throw new RaoError(ErrorCode.InvalidMessage, `env: ${r.error.issues.map((i) => i.message).join("; ")}`);
     }
-    return saveEnvSnapshot(r.data, this.paths.env);
+    const snap = await saveEnvSnapshot(r.data, this.paths.env);
+    if (this.executor) await this.applyExecutorConfig(this.cfg);
+    return snap;
   }
 
   /* ------------------------------------------------------------------ *
@@ -782,16 +815,17 @@ function safeUser(): string {
   try { return userInfo().username; } catch { return ""; }
 }
 
-/** RFC 7386 JSON merge patch: objects merge, everything else replaces. */
-function mergePatch(base: unknown, patch: Record<string, unknown>): unknown {
-  const out: Record<string, unknown> = { ...(base as Record<string, unknown>) };
-  for (const [k, v] of Object.entries(patch)) {
-    if (v && typeof v === "object" && !Array.isArray(v) &&
-        out[k] && typeof out[k] === "object" && !Array.isArray(out[k])) {
-      out[k] = mergePatch(out[k], v as Record<string, unknown>);
-    } else {
-      out[k] = v;
-    }
+/** RFC 7386 JSON merge patch: objects merge, null deletes a key, everything
+ *  else replaces (arrays included). */
+function mergePatch(base: unknown, patch: unknown): unknown {
+  if (patch === null || typeof patch !== "object" || Array.isArray(patch)) return patch;
+  const out: Record<string, unknown> =
+    base && typeof base === "object" && !Array.isArray(base)
+      ? { ...(base as Record<string, unknown>) }
+      : {};
+  for (const [k, v] of Object.entries(patch as Record<string, unknown>)) {
+    if (v === null) delete out[k];
+    else out[k] = mergePatch(out[k], v);
   }
   return out;
 }

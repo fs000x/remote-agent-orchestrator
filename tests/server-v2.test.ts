@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ErrorCode, LINK_VERSION, PROTOCOL_VERSION } from "../src/protocol.js";
+import { ErrorCode, LIMITS, LINK_VERSION, PROTOCOL_VERSION } from "../src/protocol.js";
 import { RAO_VERSION } from "../src/version.js";
 import {
   RegistryServer, serverPaths, tokenHashOf,
@@ -460,6 +460,26 @@ describe("admin frames and local-admin (§6.5, §14.2)", () => {
     admin.close();
     rawExec.close();
   });
+
+  it("adminReqId dedupe entries expire and are pruned (not kept forever)", async () => {
+    const adminBundle = await mintBundle("admin-exp", ["admin"]);
+    const admin = await rawNoiseAdmin(adminBundle, newKey());
+    // shorten the window for the test and start from an empty dedupe map
+    (server as unknown as { adminDedupeTtlMs: number }).adminDedupeTtlMs = 40;
+    (server as unknown as { adminReqDedupe: Map<string, unknown> }).adminReqDedupe.clear();
+    const reqId = randomUUID();
+    const b1 = await admin.call("bundles.create", { nodeId: "x-exp", roles: ["execute"] }, reqId);
+    expect(b1.ok).toBe(true);
+    await sleep(80);
+    const b2 = await admin.call("bundles.create", { nodeId: "x-exp", roles: ["execute"] }, reqId);
+    expect(b2.ok).toBe(true);
+    expect(b2.data.bundle).not.toBe(b1.data.bundle);
+    expect(b2.data.bundleId).not.toBe(b1.data.bundleId);
+    const dedupe = (server as unknown as { adminReqDedupe: Map<string, unknown> }).adminReqDedupe;
+    expect(dedupe.size).toBe(1); // the expired entry was dropped
+    expect(dedupe.has(reqId)).toBe(true);
+    admin.close();
+  });
 });
 
 describe("routing and the goal ledger (§6.4)", () => {
@@ -603,6 +623,77 @@ describe("routing and the goal ledger (§6.4)", () => {
     await sleep(60);
     expect(await init1.routeGoal("exec-off", { protocol: PROTOCOL_VERSION, goalId: "g-off", objective: "x" }, "g-off"))
       .toMatchObject({ accepted: false, code: ErrorCode.NodeOffline });
+  });
+
+  it("list-nodes is role-gated: execute-only nodes get ROLE_DENIED; initiating/admin nodes see the directory", async () => {
+    const execOnly = mkLink(await mintBundle("exec-list", ["execute"]), newKey());
+    const admin = mkLink(await mintBundle("admin-list", ["admin"]), newKey());
+    const init = mkLink(await mintBundle("init-list", ["initiate"]), newKey());
+    await Promise.all([waitLive(execOnly), waitLive(admin), waitLive(init)]);
+    // execute-only: no directory (hides nodeIds, peers, host/user/workspace caps)
+    expect(await execOnly.listNodes(300)).toBeNull();
+    expect(server.audit.tail(30).some((e) =>
+      e.event === "route_denied" && e.nodeId === "exec-list" && e.cmd === "list-nodes")).toBe(true);
+    const adminDir = await admin.listNodes(1000);
+    expect(Array.isArray(adminDir)).toBe(true);
+    expect(adminDir!.some((n) => n.nodeId === "exec-list")).toBe(true);
+    const initDir = await init.listNodes(1000);
+    expect(initDir!.some((n) => n.nodeId === "exec-list")).toBe(true);
+  });
+
+  it("an error frame from a node that is not the attach target cannot fail a pending attach", async () => {
+    const init = mkLink(await mintBundle("init-atk", ["initiate"]), newKey());
+    const received: Array<Record<string, unknown>> = [];
+    const exec = mkLink(await mintBundle("exec-atk", ["execute"]), newKey(), {
+      executor: { handleFrame: (msg) => { received.push(msg); } },
+    });
+    const rogue = mkLink(await mintBundle("rogue-atk", ["execute"]), newKey());
+    await Promise.all([waitLive(init), waitLive(exec), waitLive(rogue)]);
+
+    const ch = init.openChannel("g-atk");
+    const attachP = init.routeAttach("exec-atk", "g-atk", 4000);
+    await waitFor(() => received.length === 1, 3000, "attach at executor");
+    rogue.sendFrame({ type: "error", goalId: "g-atk", message: "unknown goalId" });
+    await sleep(80);
+    // the target's real answer still lands: the rogue error did not clear pendingAttaches
+    exec.sendFrame({ type: "attached", goalId: "g-atk", initiatorId: "init-atk", status: "running" });
+    exec.sendFrame({
+      type: "event", goalId: "g-atk", seq: 1,
+      event: { protocol: PROTOCOL_VERSION, kind: "started", goalId: "g-atk", ts: 1, data: {} },
+    });
+    await expect(attachP).resolves.toBeUndefined();
+    expect(ch.events).toHaveLength(1);
+    expect(server.audit.tail(30).some((e) =>
+      e.event === "route_denied" && e.nodeId === "rogue-atk" && /not the executor/.test(String(e.reason)))).toBe(true);
+  });
+
+  it("a node link drops an overlong server line instead of buffering it", async () => {
+    const { createServer } = await import("node:net");
+    const sockets = new Set<import("node:net").Socket>();
+    const srv = createServer((sock) => {
+      sockets.add(sock);
+      sock.on("close", () => sockets.delete(sock));
+      sock.write("x".repeat(LIMITS.preAuthLineMax + 128)); // no newline, never ends
+    });
+    const portCap = await new Promise<number>((resolve) => srv.listen(0, "127.0.0.1", () => {
+      resolve((srv.address() as { port: number }).port);
+    }));
+    try {
+      const key = newKey();
+      const link = new NodeLink({
+        endpoint: `127.0.0.1:${portCap}`, nodeId: "n-cap",
+        noiseKey: { ...key, serverPub: newKey().pub, roles: ["execute"] },
+        heartbeatMs: 1000, pongTimeoutMs: 5000, backoffBaseMs: 20, backoffCapMs: 40,
+        jitter: () => 0.5,
+      });
+      links.push(link);
+      link.start();
+      await waitFor(() => /line too long/.test(link.status().lastError), 2000, "line cap failure");
+      link.stop();
+    } finally {
+      for (const s of sockets) s.destroy();
+      srv.close();
+    }
   });
 
   it("rebuilds a lost ledger from attach: right initiator accepted, wrong one refused", async () => {

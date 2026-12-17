@@ -1,8 +1,10 @@
 /** The shell: token gate, header with link badge, tab navigation. */
 import { useEffect, useState } from "preact/hooks";
 import { api, ApiError, clearToken, getToken, setToken } from "./api";
+import { ConfigPage } from "./config";
+import { ServerPage } from "./server";
 import {
-  ConfigPage, GoalsPage, HomePage, JoinPage, LogsPage, NodesPage, ReportsPage, ServerPage,
+  GoalsPage, HomePage, JoinPage, LogsPage, NodesPage, ReportsPage,
 } from "./pages";
 
 function TokenGate(props: { onSet: (t: string) => void; initialError?: string | null }) {
@@ -20,10 +22,10 @@ function TokenGate(props: { onSet: (t: string) => void; initialError?: string | 
   );
 }
 
-const TABS: Array<{ id: string; label: string; admin?: boolean }> = [
+const TABS: Array<{ id: string; label: string; admin?: boolean; need?: "directory" | "dispatch" }> = [
   { id: "home", label: "本机" },
-  { id: "nodes", label: "节点" },
-  { id: "goals", label: "Goal" },
+  { id: "nodes", label: "节点", need: "directory" },
+  { id: "goals", label: "Goal", need: "dispatch" },
   { id: "reports", label: "报告 / DAG" },
   { id: "config", label: "配置" },
   { id: "join", label: "接入" },
@@ -37,6 +39,7 @@ export function App() {
   const [health, setHealth] = useState<Record<string, unknown> | null>(null);
   const [node, setNode] = useState<Record<string, unknown> | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
 
   useEffect(() => {
     if (!token) return;
@@ -58,14 +61,26 @@ export function App() {
     void tick();
     const iv = setInterval(() => { void tick(); }, 2000);
     return () => { stopped = true; clearInterval(iv); };
-  }, [token]);
+  }, [token, refreshTick]);
 
   if (!token) return <TokenGate initialError={error} onSet={(t) => { setToken(t); setTokenState(t); setError(null); }} />;
   const roles = ((node?.roles ?? health?.roles) as string[] | undefined) ?? [];
   const isAdmin = roles.includes("admin");
+  const canDirectory = roles.includes("initiate") || isAdmin;
+  const canDispatch = roles.includes("initiate");
   const link = (health?.link ?? null) as { state?: string } | null;
   const onError = (s: string): void => setError(s);
-  const visible = TABS.filter((t) => !t.admin || isAdmin);
+  const visible = TABS.filter((t) => {
+    if (t.admin && !isAdmin) return false;
+    if (t.need === "directory" && !canDirectory) return false;
+    if (t.need === "dispatch" && !canDispatch) return false;
+    return true;
+  });
+
+  useEffect(() => {
+    if (!visible.some((t) => t.id === tab)) setTab("home");
+  }, [visible.map((t) => t.id).join(","), tab]);
+
   return (
     <div class="app">
       <header>
@@ -84,12 +99,18 @@ export function App() {
       </nav>
       {error ? <div class="error-bar" onClick={() => setError(null)}>{error}（点击关闭）</div> : null}
       <main>
-        {tab === "home" && <HomePage health={health} node={node} onError={onError} />}
-        {tab === "nodes" && <NodesPage onError={onError} />}
-        {tab === "goals" && <GoalsPage onError={onError} />}
+        {tab === "home" && <HomePage health={health} node={node} onError={onError} onOpenConfig={() => setTab("config")} />}
+        {tab === "nodes" && canDirectory && <NodesPage onError={onError} />}
+        {tab === "goals" && canDispatch && <GoalsPage onError={onError} />}
         {tab === "reports" && <ReportsPage onError={onError} />}
-        {tab === "config" && <ConfigPage onError={onError} />}
-        {tab === "join" && <JoinPage onError={onError} />}
+        {tab === "config" && <ConfigPage node={node} onError={onError} />}
+        {tab === "join" && (
+          <JoinPage
+            onError={onError}
+            onJoined={() => setRefreshTick((n) => n + 1)}
+            onNavigate={(t) => setTab(t)}
+          />
+        )}
         {tab === "logs" && <LogsPage onError={onError} />}
         {tab === "server" && isAdmin && <ServerPage onError={onError} />}
       </main>

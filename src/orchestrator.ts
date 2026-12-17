@@ -863,6 +863,9 @@ export class GoalRun {
     return {
       goalId: this.goalId,
       deviceId: this.goal.deviceId,
+      objective: this.goal.objective,
+      workspace: this.goal.workspace ?? null,
+      agent: this.goal.agent ?? "builtin",
       state: this.state,
       error: this.error,
       attemptCount: this.attemptCount,

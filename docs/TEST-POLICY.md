@@ -67,10 +67,16 @@ v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
 19. Web UI 与静态托管：`GET /` 带 CSP 且免 token，`/assets/*` 可取，路径穿越被拒；
     UI token 从 `#token=` 进 sessionStorage 并清理地址栏；`npm run build` 过
     `scripts/check-web.mjs`（无内联脚本/事件属性、资产存在）；`/api/remote/bundles.create`
-    的一次性 bundle 不被脱敏，而日志与其它响应仍脱敏。
+    的一次性 bundle 不被脱敏，而日志与其它响应仍脱敏；配置页结构化保存
+    （含 env null 删除补丁、非法 JSON 拒绝）、Server 管理概览/签发/台账/审计、
+    接入流程与跳转均有组件测试。
 20. 安装器与 doctor：三平台 unit/plist/XML 产物快照、`--dry-run` 与注入 `exec`
     不触碰系统；doctor 覆盖通用与 Linux/macOS/Windows 分支（POSIX 凭据权限只在
     非 win32 宿主实测）。
+21. 内存保留与懒加载：executor 终态按条数/TTL 驱逐后 attach/status/重复 goal
+    仍从磁盘工作；`recover()` 不把终态记录装入内存；`reconfigure` 可热换策略；
+    server `list-nodes` 仅 initiate/admin，execute-only 被拒并入审计；非目标
+    节点的 `error` 帧不能打断 pending attach；`adminReqDedupe` 会过期清理。
 
 ## 环境卫生（Windows 教训）
 
@@ -98,7 +104,7 @@ v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
 
 ## 当前基线
 
-- 单元/集成：**262 个用例**（`npx vitest run` 全绿；25 文件，含 web 组件 6、
+- 单元/集成：**273 个用例**（`npx vitest run` 全绿；25 文件，含 web 组件 9、
   installers 16、doctor 10、server-cli-config 1），Windows 与 Linux（Ubuntu
   20.04，Node 20.20.2）都跑过全量；macOS 由 CI 矩阵覆盖（尚未在 GitHub 上运行过）。
 - 进程闸门（不需要真机）：`core-verify.mjs`（32 项）、`cli-verify.mjs`（20 项）、

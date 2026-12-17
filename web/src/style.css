@@ -34,9 +34,16 @@ button.danger:hover { border-color:var(--err); }
 input, select, textarea { background:#0d1218; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:.35rem .55rem; font:inherit; }
 input, select { min-width: 120px; }
 textarea.code { width:100%; font-family: ui-monospace, Consolas, monospace; font-size:.82rem; }
+textarea { font-family: inherit; }
 .row { display:flex; align-items:center; gap:.6rem; flex-wrap:wrap; margin:.4rem 0; }
 .row label { display:flex; align-items:center; gap:.35rem; color:var(--muted); }
 .row label input, .row label select { color:var(--fg); }
+.form-col { display:flex; flex-direction:column; gap:.6rem; }
+.form-col label { display:flex; flex-direction:column; gap:.25rem; color:var(--muted); }
+.form-col .row label { display:flex; flex-direction:row; align-items:center; color:var(--muted); }
+.form-col textarea, .form-col input { color:var(--fg); }
+details summary { cursor:pointer; margin:.4rem 0; }
+.acc { color:var(--acc); }
 .check { gap:.2rem !important; color:var(--fg) !important; }
 .badge { padding:.05rem .5rem; border-radius:10px; font-size:.75rem; border:1px solid var(--line); color:var(--muted); }
 .badge.live, .badge.done { color:var(--ok); border-color:#2d5a3f; }

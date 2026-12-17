@@ -1643,6 +1643,74 @@ GitHub 上实际运行。
   XML 设置与任务生命周期，未做真实断电/睡眠实验；GitHub Actions 尚未运行；
   Chromium 以外的浏览器未测试。
 
+### 19.6 评审修复与 Web 管理页完成（2026-12-17）
+
+针对代码评审提出的 P1/P2/P3 项与 Web 管理页可用性完成一轮修复；代码在
+`feature/v2.0.0` 上追加提交。Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）
+均为 **273 个用例**（25 文件）全绿；三个进程闸门全部 PASS；Web 构建通过 CSP
+检查。
+
+| 评审项 | 修复 |
+|---|---|
+| P1 executor 内存中的 goal 永不释放 | `Executor` 增加与 orchestrator 同口径的终态保留（`runsMaxTerminal` 500 + `runsRetentionMs` 1 小时，可由构造选项覆盖），`finishGoal` 与周期定时器调用 `sweep()`；`recover()` 只为 `running` 记录生成 `EXECUTOR_RESTARTED` 并写回，终态记录留在磁盘不加载进内存；`attach`/`status`/`inject` 与重复 `goal` 去重未命中内存时同步懒加载 `state/exec/<goalId>.json`（被淘汰后的重复派发仍只重放、不重跑）；`writes` 中已落盘的 Promise 及时清理 |
+| P2 list-nodes 无角色门槛、泄露主机信息 | `handleRoute` 中 `list-nodes` 先检查角色：仅 `initiate` 或 `admin` 可读；只有 `execute` 的节点收到 `ROLE_DENIED` 并写 `route_denied` 审计。`service.refreshNodes()` 对非 `initiate`/`admin` 节点直接返回空，避免发起被拒请求（真机测试曾看到 execute 节点触发一条 `route_denied` 审计，据此补上） |
+| P2 error 帧在归属校验前清理 pendingAttaches | `ledgerRoute` 的 `error` 分支只在 `pendingAttach.target === fromNodeId` 或 `ledgerEntry.targetId === fromNodeId` 时动作；否则不清理挂起项、不转发，并写 `route_denied` 审计。新增回归测试：第三个节点伪造 error 帧不能打断合法 attach |
+| P3 node 侧仍用无上限 readline | `NodeLink` 改用 `src/wire.ts` 的 `attachLineReader`：注册前 `preAuthLineMax`（32 KB），注册后 `lineMax`（1 MB），超限断链并记录 `line too long`；新增超长行测试 |
+| P3 关联 ID 可猜 | `NodeLink` 的 `routeAckId`/`ack`/`adminReqId` 改为 `randomBytes(16)` 128 位随机后缀（保留前缀与时间戳便于排查），不再用 `Math.random` 6 位 base36 |
+| P3 adminReqDedupe 只增不删 | 每次管理操作清理已过期条目，并限制最多 1000 条；去重窗口可由 `adminDedupeTtlMs` 覆盖（测试用 40 ms 验证过期后重新签发与清理） |
+
+同轮补齐的协议/接口细节：
+
+- `PUT /api/config` 的 JSON merge patch 改为 RFC 7386 语义：`null` 删除对象键
+  （此前无法删除 `executor.env` 的某个覆盖项）；`executor` 配置保存后对运行中的
+  executor **立即生效**（`Executor.reconfigure(policy, env)`），`restartRequired`
+  只保留 `node`/`server`/`core`；`env refresh` 也会让 executor 采用新快照；
+  修复了初始即已加入的节点在 `/api/join` 重连后 executor 仍向旧 `link` 发帧的
+  问题（`Executor.setSend`）。
+- `GET /api/goals/:id` 的实时快照补充 `objective`/`workspace`/`agent`；server
+  `overview` 增加 `publicAddress`，`nodes.list` 增加 `peer`。
+- Web 管理页补齐：
+  - **配置**：结构化 executor 表单（白名单每行一个、默认 workspace、发起方、
+    builtin/claude、claudeAutoApprove、ensureWorkspace、并发上限、env 覆盖
+    JSON），前端校验后经 null 删除补丁提交，保存即生效并提示；只读显示节点身份、
+    server pin、核心端口/启动配置、工具环境快照。
+  - **Server 管理**：自动刷新（5 s）；概览显示对外地址/监听/数据目录/指纹；
+    签发 bundle 支持可选 TTL 与一键复制；节点表显示 peer、版本、host/user/
+    workspace、lastSeen、撤销；新增 Server 台账（`goals.list`）与可读审计表。
+  - **节点/Goal/日志**：自动刷新；Goal 详情显示 objective/workspace/result/steps，
+    SSE 事件按 kind 格式化（started/progress/step_result 的输出/result/state），
+    支持 builtin 与 claude 后端派发；报告页支持两份报告对比；接入页成功后立即
+    刷新头部并按角色引导配置，提示远端节点可用 SSH 端口转发访问本地面。
+  - 角色不满足时隐藏无法使用的标签页（仅 execute：隐藏节点/Goal/Server 管理，
+    保留配置/接入/日志等）；本地面请求带 `X-Rao-Client: ui`。
+  - Web 组件测试增至 9 个（结构化配置保存与 env 删除补丁、非法 JSON 拒绝、
+    Server 管理渲染与签发、接入流程与跳转）。
+
+真机 Web 流程验证（2026-12-17，Windows 管理员 + Linux 执行节点）：
+
+- Windows 上临时 `rao server`（192.168.0.18:9700）与管理员 `rao core`
+  （本地端口 9735/9736，roles `[initiate,admin]`）；浏览器打开管理员 UI 的
+  Server 管理页，看到概览（对外地址、指纹、节点、数据目录）、节点能力、bundle、
+  台账与审计；在页面为 `linux-web` 签发 execute bundle 并复制。
+- Linux 设备（`diablo-100`，Node 20.20.2）用该 bundle `rao join`，状态 `live`；
+  通过 `ssh -L 9730:127.0.0.1:9730` 隧道打开 Linux 节点本地 UI（只显示 execute
+  节点可用的标签页），在「配置」页填写 workspace 白名单 `/tmp/rao-linux-ws`、
+  默认 workspace 与 `executor.env` 覆盖 `RAO_WEB_TEST=from-web` 并保存，页面提示
+  「已保存并立即生效」；未重启 core（同一 pid），首页显示新白名单，配置文件已
+  落盘。
+- 回到管理员 UI 的 Goal 页（节点已自动上线），不填写 workspace 直接派发
+  `echo web-real-ok-$RAO_WEB_TEST`；SSE 显示 `#2 started host=diablo-pc`、
+  `#4 step_result s1 ok · web-real-ok-from-web`、`#5 result success` 与 `done`；
+  Server 管理页显示该 goal 台账与审计，证明 Web 配置实时进入真实 executor。
+- 另起一个未接入的 Windows `rao core`（端口 9737/9738），在浏览器「接入」页粘贴
+  bundle 提交：无需重启即变为 `web-join [initiate] live`，头部与可用标签页立即
+  更新。
+- 测试后的临时 server、core、SSH 隧道、Linux 目录均已清理。
+
+`feature/v1.1.9-p0-hardening` 分支同步补上同源的 `list-nodes` 角色门槛（仅
+`initiate` 可读目录，execute-only 返回 `ROLE_DENIED`；对应测试调整并新增），
+提交 `a0d6b83` 已推送。
+
 ---
 
 ## 20. 验收测试清单

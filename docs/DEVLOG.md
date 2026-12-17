@@ -730,3 +730,53 @@
   → server 显示 `online:false, revoked:true` 且执行端链路断开。
 - 仍未验证：macOS 全部内容；Windows 任务的无窗口/断电/睡眠恢复实测；GitHub
   Actions 首次运行；Chromium 以外的浏览器。
+
+## v2.0.0 follow-up (2026-12-17) — 评审 P1/P2/P3 修复与 Web 管理页完成
+
+> 逐项记录见 `docs/DESIGN-V2.md` §19.6。提交在 `feature/v2.0.0` 上。
+
+### 修复
+
+- **P1 executor 内存保留**：终态记录按 `runsMaxTerminal`（500）+`runsRetentionMs`
+  （1 小时）驱逐，`finishGoal`/定时器调用 `sweep()`；`recover()` 不再把所有
+  `state/exec/*.json` 读进内存（只为 `running` 生成 `EXECUTOR_RESTARTED` 写回），
+  attach/status/inject/重复 goal 去重懒加载磁盘记录；`writes` 表结束后清理。
+- **P2 server 授权**：`list-nodes` 在角色检查之后（仅 `initiate` 或 `admin`；
+  只有 `execute` 收到 `ROLE_DENIED` 并入 `route_denied` 审计）；
+  `service.refreshNodes()` 对非 initiate/admin 直接返回 []，避免无谓的拒绝审计。
+  `ledgerRoute` 的 `error` 帧先校验发送者是否为 pendingAttach/ledger 的目标，
+  否则不清理不转发并入审计。
+- **P3**：NodeLink 改用 `wire.ts` 带长度上限的 `attachLineReader`（preAuth 32 KB /
+  line 1 MB，超限 `line too long` 断链）；关联 ID 改 128 位 `randomBytes(16)`；
+  server `adminReqDedupe` 每次管理操作清理过期项并限制 1000 条（TTL 可注入测试）。
+- **接口细节**：`PUT /api/config` 修成 RFC 7386（null 删除键）；executor 配置
+  （含 env）保存与 `rao env refresh` 后对运行中 executor 立即重配，不再要求重启；
+  初始已加入节点 `/api/join` relink 后 executor 跟随新 link（`setSend`）；goal
+  快照补 `objective/workspace/agent`；server overview 补 `publicAddress`、nodes
+  补 `peer`。
+
+### Web 管理页
+
+- 配置页改为结构化 executor 表单（白名单/默认 workspace/发起方/agents/开关/
+  并发/env JSON），带前端校验、env 删除补丁、保存即生效提示、只读身份与 core
+  摘要、工具环境快照查看。
+- Server 管理页补全：概览对外地址/监听/数据目录、节点 peer/能力/lastSeen、
+  bundle 可选 TTL 与一键复制、Server 台账、可读审计表、5s 自动刷新。
+- 节点/Goal/日志自动刷新；Goal SSE 事件按 kind 格式化（step_result 输出可见），
+  详情显示 objective/workspace/steps，支持 builtin/claude 后端；报告页支持对比；
+  接入页成功后立即刷新头部并跳转配置，补充远端 SSH 隧道说明；按角色隐藏不可用
+  标签页。Web 组件测试 6 → 9。
+
+### 验证
+
+- Windows：**273 用例**（25 文件）全绿；`core-verify`(32) / `cli-verify`(20) /
+  `cluster-verify`(17) PASS。Linux（Ubuntu 20.04，Node 20.20.2）：**273 用例**
+  全绿 + 三闸门全 PASS；CSP 构建检查通过。
+- 真机 Web 流程（Windows admin 9735 + server 9700 ↔ Linux `linux-web`）：
+  管理员 UI 签发 bundle → Linux `rao join` → SSH 隧道打开 Linux 本地 UI → 配置页
+  保存 workspace 白名单/default/`RAO_WEB_TEST=from-web`，提示立即生效，同 pid
+  配置文件落盘 → 管理员 UI Goal 页不填 workspace 派发
+  `echo web-real-ok-$RAO_WEB_TEST` → SSE `step_result` 显示 `web-real-ok-from-web`
+  且 `done` → Server 台账/审计可见；另在未接入的 Windows core 上从接入页粘贴
+  bundle，无需重启变为 `web-join [initiate] live`。临时资源已清理。
+- 仍未验证：macOS；GitHub Actions 实跑；Chromium 之外浏览器。
