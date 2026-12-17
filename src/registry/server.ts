@@ -558,6 +558,13 @@ export class RegistryServer {
       return;
     }
     if (msg.cmd === "list-nodes") {
+      const node = this.nodes.get(fromNodeId);
+      // the directory carries peer addresses and host/user/workspace caps:
+      // only an initiating node may enumerate it (execute-only gets denied)
+      if (!node || !node.roles.includes("initiate")) {
+        return deny(ErrorCode.RoleDenied,
+          `node ${fromNodeId} lacks the initiate role`);
+      }
       send({
         type: "node-list", routeAckId: msg.routeAckId,
         nodes: this.directory(),

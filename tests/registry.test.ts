@@ -407,6 +407,17 @@ describe("registry: ledger denials", () => {
     executor.destroy();
   }, 15000);
 
+  it("list-nodes from an execute-only node → ROLE_DENIED (no directory leak)", async () => {
+    const executor = mkExecutor(port, "node-exec-list", token);
+    await waitOnline("node-exec-list");
+    executor.send({ cmd: "list-nodes", routeAckId: "ln-denied" });
+    const ack = await executor.waitFor(
+      (m) => m.type === "route-ack" && m.routeAckId === "ln-denied");
+    expect(ack).toMatchObject({ accepted: false, code: "ROLE_DENIED" });
+    expect(executor.lines.some((m) => m.type === "node-list")).toBe(false);
+    executor.destroy();
+  }, 15000);
+
   it("CYCLE_DETECTED when the target is already in provenance", async () => {
     const initiator = await mkInitiator("node-init");
     const executor = mkExecutor(port, "node-exec", token);
@@ -674,13 +685,13 @@ describe("registry: pre-registration hygiene", () => {
     // a confirmed link carries far more than the pre-auth cap
     const node = scriptNode(port, "node-big", token, ["execute"], () => {});
     await waitOnline("node-big");
-    node.send({ cmd: "list-nodes", routeAckId: "big", pad: "y".repeat(200 * 1024) });
-    const list = await node.waitFor((m) => m.type === "node-list" && m.routeAckId === "big");
-    expect(Array.isArray(list.nodes)).toBe(true);
+    node.send({ cmd: "ping", pad: "y".repeat(200 * 1024) });
+    const pong = await node.waitFor((m) => m.type === "pong");
+    expect(pong.type).toBe("pong");
     expect(node.closed).toBe(false);
 
     // but not more than the post-auth cap
-    node.send({ cmd: "list-nodes", routeAckId: "huge", pad: "z".repeat(LIMITS.lineMax + 64 * 1024) });
+    node.send({ cmd: "ping", pad: "z".repeat(LIMITS.lineMax + 64 * 1024) });
     const err = await node.waitFor((m) => m.type === "error");
     expect(err).toMatchObject({ type: "error", code: "FRAME_TOO_LARGE" });
     await waitUntil(() => node.closed, 4000, "oversized registered link closed");
