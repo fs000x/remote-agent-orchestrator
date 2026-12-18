@@ -811,3 +811,34 @@
   构建检查通过。
 - 真实 server 冒烟：只读 `rao server status/nodes/audit` 后 `audit.log` 中
   `admin` 条目为 0；`rao server bundle` 后为 1（`bundles.create`）。
+
+## main follow-up (2026-12-18, patch 0003) — 节点服务安装/属主/重启/环境快照与审计显示
+
+> 审查并合入补丁 `0003-v2-node-service-install-and-audit.patch`；逐项确认问题后
+> 在 main 上合入并修正几处遗漏。记录见 `docs/DESIGN-V2.md` §19.8。
+
+### 合入内容
+
+- `src/service/installers.ts`：`resolveServiceUser`（sudo 取 `SUDO_USER`，拒绝
+  root / POSIX `--account root`）；`write()` 失败返回 `ok:false` 不再抛出，
+  各平台写失败即停（含 Windows UTF-16 重写）；macOS 重装先 `bootout` 再
+  `bootstrap`；root 安装 LaunchDaemon 在 bootstrap 前 `chown -R user stateDir`；
+  `serviceControl` 探测 `gui/<uid>` 与 `system` 两个 launchd 域并发 sudo 提示。
+- `src/cli.ts`：安装前解析 node 服务用户；`managedBy=service` 在
+  installService 前写入（让 installer 的 chown 覆盖到），失败回滚旧值并把目录
+  交还用户；`cmdRun` 只接受绝对路径 workspace。
+- `src/core/policy.ts` + `src/core/service.ts`：`advertisedWorkspace` 展开 `~`
+  后写进 caps.workspace；`CoreService.create` 与 `nodeCaps()` 两处都改（补丁
+  只改了前者）。
+- `src/runtime/rda.mjs`：`which(name, env)` 优先用执行端环境快照的
+  PATH/PATHEXT；claude 后端与 recon 工具/agent 探测传 `this.env`。
+- `src/registry/server.ts`：`register_rejected` 两条审计加 `peer`。
+- `web/src/server.tsx`：`fmtAuditTime` 按本地时区显示审计时间。
+- 测试：installers 16→24、policy 13→14、runtime_rda 18→19（win32 跳过 sh
+  伪 claude），core-cluster caps workspace 断言按 `normalizePath` 比较。
+
+### 验证
+
+- Windows：**287 用例**（26 文件）全绿；三闸门 PASS。Linux（Ubuntu 20.04，
+  Node 20.20.2）：**287 用例**全绿 + 三闸门 PASS；CSP 构建检查通过。
+- 补丁作者提供的 macOS LaunchDaemon 真机验证未在本机独立复现（无 macOS 设备）。

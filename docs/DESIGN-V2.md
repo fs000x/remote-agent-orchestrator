@@ -1738,6 +1738,42 @@ GitHub 上实际运行。
   `rao server status` / `nodes` / `audit`（只读）后 `audit.log` 的 `admin` 条目为
   0；执行 `rao server bundle`（变更）后为 1，记录为 `op:"bundles.create"`。
 
+### 19.8 节点服务安装与审计显示补丁（2026-12-18）
+
+审查并合入外部补丁 `0003-v2-node-service-install-and-audit.patch`（基线
+`461233a`）。逐项确认所述问题在当前 `main` 存在，补丁方向正确；合入时修正了
+补丁中的几处遗漏/时序问题。
+
+确认并修复的问题：
+
+| 问题 | 修复 |
+|---|---|
+| root 安装 node 服务后 `~/.rao/core/{config,env}.json` 变为 root 0600，LaunchDaemon 读不了 | macOS root node 安装在 `bootstrap` 前 `chown -R <user> <stateDir>`；cmdServiceInstall 成功/失败路径也会把状态目录交还用户（POSIX root 时） |
+| sudo 重置 `USER=root`，LaunchDaemon `UserName` 写成 root | 新增 `resolveServiceUser(env, {platform, account, isRoot})`：优先 `--account`（POSIX 拒绝 root），root 取 `SUDO_USER`，root 无 `SUDO_USER` 在 macOS/其他平台给出明确错误并返回 1；不再静默装成 root |
+| `installService` 写文件失败直接抛出、`managedBy=service` 已提前写入导致 `rao start` 失效 | `write()` 捕获错误置 `report.ok=false` 并返回 boolean，各分支（含 Windows UTF-16 写入）失败即停；`cmdServiceInstall` 改为在 `installService` 前写 `managedBy=service`（保证 installer 的 chown 覆盖到它）、失败时回滚为原值并归还目录属主 |
+| macOS LaunchDaemon 下 `rao status/start/restart` 只查 `gui/<uid>` 失败 | `serviceControl` darwin node 先 `launchctl print` 探测 `gui/<uid>` 与 `system` 两域，再对所在域执行；非 root 操作系统域给出 `sudo rao …` 提示 |
+| 重复安装 LaunchDaemon 时 `bootstrap` 报 EIO | darwin 三个安装分支 `bootstrap` 前先 `launchctl bootout <domain>/<label>`（未加载失败忽略） |
+| 服务启动的 core PATH 最小，claude 后端/工具探测找不到 `claude` | `rda.mjs` 的 `which(name, env)` 使用 `env.PATH`/`env.PATHEXT` 优先；claude 后端与 recon 的 tools/agents 探测传 `this.env` |
+| `rao run` 使用 `~/...` 上报 workspace 触发 `INVALID_MESSAGE` | 新增 `advertisedWorkspace(cfg, home)`（展开 `~`/规范化绝对路径），`CoreService.create` 与 `nodeCaps()` 两处 caps 都使用它；`cmdRun` 仅接受 `isAbsPath` 的值，否则省略让执行端用自己的默认 |
+| `register_rejected` 审计无来源 IP | 两处写入加 `peer: conn.peer` |
+| 管理页审计时间显示 UTC 原样 | Web `fmtAuditTime` 将可解析 ISO 时间转本地时区显示 |
+
+相对补丁的增量修正：
+
+- `CoreService.nodeCaps()`（`/api/join`/relink 路径）同样使用 `advertisedWorkspace`，
+  补丁只改了构造时的第一处。
+- 调整安装时序避免补丁里「bootstrap 后 root 重写 config 再 chown」的竞态；安装
+  失败回滚 `managedBy` 并归还状态目录。
+- `resolveServiceUser` 在 POSIX 上拒绝显式 `--account root`（与「节点服务绝不以
+  root 运行」的注释一致；Windows 仍允许 `SYSTEM` 等任务账户）。
+- Windows 分支检查 `write()` 返回值并捕获 UTF-16 重写错误。
+- 测试跨平台：伪 `claude` sh 脚本在 win32 跳过；`core-cluster` 的 caps workspace
+  断言改用 `normalizePath`（Windows 小写、macOS `/private` 真实路径）。
+
+验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **287 个用例**（26 文件）
+全绿，三个进程闸门全部 PASS，CSP 构建检查通过。补丁所述 macOS LaunchDaemon 真机
+部署验证由补丁作者完成；本机无 macOS 设备，未独立复现。
+
 ---
 
 ## 20. 验收测试清单

@@ -108,8 +108,8 @@ v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
 
 ## 当前基线
 
-- 单元/集成：**277 个用例**（`npx vitest run` 全绿；26 文件，含 web 组件 10、
-  installers 16、doctor 10、audit 1、server-cli-config 1），Windows 与 Linux
+- 单元/集成：**287 个用例**（`npx vitest run` 全绿；26 文件，含 web 组件 10、
+  installers 24、doctor 10、audit 1、server-cli-config 1），Windows 与 Linux
   （Ubuntu 20.04，Node 20.20.2）都跑过全量；macOS 由 CI 矩阵覆盖（尚未在 GitHub
   上运行过）。
 - 进程闸门（不需要真机）：`core-verify.mjs`（32 项）、`cli-verify.mjs`（20 项）、

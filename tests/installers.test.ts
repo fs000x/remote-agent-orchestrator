@@ -6,7 +6,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   defaultServerConfigPath, defaultServerDataDir, installService, launchdPlist,
-  serviceControl, systemdServerUnit, systemdUserUnit, uninstallService,
+  resolveServiceUser, serviceControl, systemdServerUnit, systemdUserUnit, uninstallService,
   windowsTaskXml,
 } from "../src/service/installers.js";
 import { aclTooOpen, mentionsProtectedDir, proxyBypassesLoopback } from "../src/core/doctor.js";
@@ -229,6 +229,134 @@ describe("install / uninstall (dry run + injected exec)", () => {
     expect(r.ok).toBe(true);
     await serviceControl("server", "restart", { platform: "win32", exec });
     expect(calls.slice(-2)).toEqual(["schtasks /End /TN rao-server", "schtasks /Run /TN rao-server"]);
+  });
+});
+
+describe("node service user resolution (sudo keeps only SUDO_USER)", () => {
+  it("uses SUDO_USER under sudo instead of USER=root", () => {
+    expect(resolveServiceUser({ USER: "root", LOGNAME: "root", SUDO_USER: "alice" }, { isRoot: true }))
+      .toEqual({ user: "alice" });
+    expect(resolveServiceUser({ USER: "root", SUDO_USER: "alice" }, { platform: "darwin", isRoot: true }))
+      .toEqual({ user: "alice" });
+  });
+  it("refuses root without SUDO_USER and explicit --account root on POSIX", () => {
+    const darwin = resolveServiceUser({ USER: "root", LOGNAME: "root" }, { platform: "darwin", isRoot: true });
+    expect(darwin.user).toBe("");
+    expect(darwin.error).toMatch(/--account/);
+    const linux = resolveServiceUser({ USER: "root" }, { platform: "linux", isRoot: true });
+    expect(linux.user).toBe("");
+    expect(linux.error).toMatch(/not root/);
+    const explicitRoot = resolveServiceUser({}, { platform: "linux", isRoot: true, account: "root" });
+    expect(explicitRoot.user).toBe("");
+    expect(explicitRoot.error).toMatch(/must not run as root/);
+  });
+  it("non-root uses the invoking user; --account wins anywhere", () => {
+    expect(resolveServiceUser({ USER: "alice" }, { platform: "linux", isRoot: false })).toEqual({ user: "alice" });
+    expect(resolveServiceUser({ USER: "root", SUDO_USER: "alice" }, { isRoot: true, account: "bob" }))
+      .toEqual({ user: "bob" });
+    expect(resolveServiceUser({}, { platform: "win32", isRoot: false, account: "SYSTEM" }))
+      .toEqual({ user: "SYSTEM" });
+  });
+});
+
+describe("node install ownership and write failures", () => {
+  it("macOS root node install (LaunchDaemon) chowns the state dir back to the login user before bootstrap", async () => {
+    const exec = vi.fn(async () => ({ code: 0, out: "", err: "" }));
+    const r = await installService({
+      role: "node", platform: "darwin", nodeBin: "/usr/bin/node", cliPath: "/rao/dist/cli.js",
+      stateDir: "/Users/alice/.rao", home: "/Users/alice", user: "alice", isRoot: true,
+      exec, dryRun: true,
+    });
+    expect(r.ok).toBe(true);
+    expect(r.artifacts[0]!.path).toBe("/Library/LaunchDaemons/com.rao.core.plist");
+    expect(r.artifacts[0]!.content).toContain("<key>UserName</key><string>alice</string>");
+    const chown = r.actions.findIndex((c) => c.startsWith("chown -R alice /Users/alice/.rao"));
+    const boot = r.actions.findIndex((c) => c.startsWith("launchctl bootstrap system"));
+    expect(chown).toBeGreaterThanOrEqual(0);
+    expect(boot).toBeGreaterThan(chown);
+    expect(exec).not.toHaveBeenCalled();
+  });
+
+  it("macOS reinstall boots the existing launchd job out before bootstrap (bootstrap fails with EIO otherwise)", async () => {
+    const exec = vi.fn(async () => ({ code: 0, out: "", err: "" }));
+    const r = await installService({
+      role: "node", platform: "darwin", nodeBin: "/usr/bin/node", cliPath: "/rao/dist/cli.js",
+      stateDir: "/Users/alice/.rao", home: "/Users/alice", user: "alice", isRoot: true,
+      exec, dryRun: true,
+    });
+    expect(r.ok).toBe(true);
+    const bootout = r.actions.findIndex((c) => c.startsWith("launchctl bootout system/com.rao.core"));
+    const bootstrap = r.actions.findIndex((c) => c.startsWith("launchctl bootstrap system"));
+    expect(bootout).toBeGreaterThanOrEqual(0);
+    expect(bootstrap).toBeGreaterThan(bootout);
+    expect(exec).not.toHaveBeenCalled();
+  });
+
+  it("an unwritable artifact path is reported as ok:false, not thrown, and skips the manager", async () => {
+    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const tmp = mkdtempSync(join(tmpdir(), "rao-svcfail-"));
+    const notADir = join(tmp, "file");
+    writeFileSync(notADir, "x");
+    try {
+      const exec = vi.fn(async () => ({ code: 0, out: "", err: "" }));
+      const r = await installService({
+        role: "node", platform: "darwin", nodeBin: "/usr/bin/node", cliPath: "/rao/dist/cli.js",
+        stateDir: "/x/.rao", home: notADir, user: "alice", exec, dryRun: false,
+      });
+      expect(r.ok).toBe(false);
+      expect(r.error).toMatch(/cannot write/);
+      expect(exec).not.toHaveBeenCalled();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
+  });
+});
+
+describe("macOS launchd service control domains", () => {
+  it("status/restart discover a system-domain LaunchDaemon instead of only trying gui/<uid>", async () => {
+    const calls: string[] = [];
+    const exec = vi.fn(async (cmd: string, args: string[]) => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (args[0] === "print" && args[1]!.startsWith("gui/")) {
+        return { code: 113, out: "", err: "Could not find service \"com.rao.core\" in domain for user gui: 501" };
+      }
+      if (args[0] === "print" && args[1] === "system/com.rao.core") {
+        return { code: 0, out: "state = running\n", err: "" };
+      }
+      return { code: 0, out: "", err: "" };
+    });
+    const status = await serviceControl("node", "status", { platform: "darwin", exec, uid: 501, isRoot: true });
+    expect(status.ok).toBe(true);
+    expect(calls).toContain("launchctl print system/com.rao.core");
+
+    calls.length = 0;
+    const restarted = await serviceControl("node", "restart", { platform: "darwin", exec, uid: 501, isRoot: true });
+    expect(restarted.ok).toBe(true);
+    expect(calls).toContain("launchctl kickstart -k system/com.rao.core");
+
+    calls.length = 0;
+    const nonRoot = await serviceControl("node", "start", { platform: "darwin", exec, uid: 501, isRoot: false });
+    expect(nonRoot.ok).toBe(false);
+    expect(nonRoot.err).toMatch(/sudo rao start/);
+  });
+
+  it("a LaunchAgent (gui domain) keeps using gui/<uid>", async () => {
+    const calls: string[] = [];
+    const exec = vi.fn(async (cmd: string, args: string[]) => {
+      calls.push(`${cmd} ${args.join(" ")}`);
+      if (args[0] === "print" && args[1] === "gui/501/com.rao.core") {
+        return { code: 0, out: "state = running\n", err: "" };
+      }
+      if (args[0] === "kickstart" && args[args.length - 1] === "gui/501/com.rao.core") {
+        return { code: 0, out: "", err: "" };
+      }
+      return { code: 113, out: "", err: "Could not find service" };
+    });
+    const r = await serviceControl("node", "restart", { platform: "darwin", exec, uid: 501, isRoot: false });
+    expect(r.ok).toBe(true);
+    expect(calls).toContain("launchctl kickstart -k gui/501/com.rao.core");
   });
 });
 

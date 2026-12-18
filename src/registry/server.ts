@@ -823,7 +823,7 @@ export class RegistryServer {
       const nodeId = typeof msg.nodeId === "string" ? msg.nodeId.slice(0, 64) : "?";
       this.audit.write("register_rejected", {
         nodeId, code: ErrorCode.LinkVersionUnsupported,
-        link: msg.link ?? null, sec: msg.sec ?? null,
+        link: msg.link ?? null, sec: msg.sec ?? null, peer: conn.peer,
       });
       this.reject(conn, ErrorCode.LinkVersionUnsupported,
         `rao-link/${LINK_VERSION} required (got link=${String(msg.link ?? "none")}, sec=${String(msg.sec ?? "none")})`);
@@ -915,7 +915,7 @@ export class RegistryServer {
         : err instanceof NoiseError
           ? ErrorCode.FingerprintMismatch
           : ErrorCode.JoinBundleInvalid;
-      this.audit.write("register_rejected", { nodeId: nid, code, reason: String((err as Error)?.message ?? err) });
+      this.audit.write("register_rejected", { nodeId: nid, code, reason: String((err as Error)?.message ?? err), peer: conn.peer });
       this.reject(conn, code, String((err as Error)?.message ?? err));
       return;
     }

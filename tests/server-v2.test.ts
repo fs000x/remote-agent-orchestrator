@@ -305,7 +305,8 @@ describe("bundles (§7)", () => {
     expect(reply.message).toMatch(/rao-link\/2 required/);
     sock.destroy();
     expect(server.audit.tail(20).some((e) =>
-      e.event === "register_rejected" && e.nodeId === "old-node" && e.code === ErrorCode.LinkVersionUnsupported)).toBe(true);
+      e.event === "register_rejected" && e.nodeId === "old-node" && e.code === ErrorCode.LinkVersionUnsupported
+      && e.peer === "127.0.0.1")).toBe(true);
   });
 
   it("a prologue that does not bind the nodeId, or the wrong server key, cannot complete the handshake", async () => {

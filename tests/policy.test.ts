@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ErrorCode, type Goal } from "../src/protocol.js";
-import { ExecutorPolicy, isInside, normalizePath } from "../src/core/policy.js";
+import { ExecutorPolicy, advertisedWorkspace, isInside, normalizePath } from "../src/core/policy.js";
 
 let root: string;
 let home: string;
@@ -104,6 +104,16 @@ describe("path containment", () => {
     const r = p.validate(goal({ workspace: upper }), "init");
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.workspace).toBe(normalizePath(allowed, home));
+  });
+});
+
+describe("advertised workspace (caps.workspace)", () => {
+  it("expands ~ to an absolute path; empty config advertises nothing", () => {
+    expect(advertisedWorkspace({ workspace: { allow: ["~/ws"], default: "~/ws" } }, home))
+      .toBe(normalizePath(join(home, "ws"), home));
+    expect(advertisedWorkspace({ workspace: { allow: [allowed], default: "" } }, home))
+      .toBe(normalizePath(allowed, home));
+    expect(advertisedWorkspace({ workspace: { allow: [], default: "" } }, home)).toBe("");
   });
 });
 

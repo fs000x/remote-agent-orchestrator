@@ -24,7 +24,7 @@ import { loadCredentials, saveCredentials, generateToken, type Credentials } fro
 import { loadEnvSnapshot, saveEnvSnapshot, execEnvironment, type EnvHandover, type EnvSnapshot } from "./env.js";
 import { EnvHandoverSchema } from "./env.js";
 import { Executor } from "./executor.js";
-import { ExecutorPolicy } from "./policy.js";
+import { ExecutorPolicy, advertisedWorkspace } from "./policy.js";
 import { fingerprintOf, isExpired, parseJoinBundle } from "./join.js";
 import { CORE_SERVICE } from "./instance.js";
 import { FileError } from "./jsonfile.js";
@@ -198,7 +198,7 @@ export class CoreService {
         caps: {
           host: hostname(),
           user: safeUser(),
-          workspace: cfg.executor.workspace.default || cfg.executor.workspace.allow[0] || "",
+          workspace: advertisedWorkspace(cfg.executor),
           maxConcurrentGoals: cfg.executor.maxConcurrentGoals,
         },
         executor: exec ? { handleFrame: (msg) => exec.handleFrame(msg) } : null,
@@ -228,7 +228,7 @@ export class CoreService {
     return {
       host: hostname(),
       user: safeUser(),
-      workspace: this.cfg.executor.workspace.default || this.cfg.executor.workspace.allow[0] || "",
+      workspace: advertisedWorkspace(this.cfg.executor),
       maxConcurrentGoals: this.cfg.executor.maxConcurrentGoals,
     };
   }

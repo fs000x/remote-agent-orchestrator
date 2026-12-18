@@ -191,11 +191,15 @@ export function runShell(cmd, opts = {}) {
   });
 }
 
-/* PATH scan (which) with Windows PATHEXT handling */
-function which(name) {
-  const pathEnv = process.env.PATH || "";
+/* PATH scan (which) with Windows PATHEXT handling.
+ * An explicit env (the executor's tool environment snapshot) wins over the
+ * core's own process.env: a core started by launchd/systemd/Task Scheduler
+ * has a minimal PATH and must still find the tools the snapshot recorded. */
+function which(name, env = null) {
+  const pathEnv = (env && typeof env.PATH === "string" ? env.PATH : process.env.PATH) || "";
+  const extSrc = env && typeof env.PATHEXT === "string" ? env.PATHEXT : process.env.PATHEXT;
   const exts = process.platform === "win32"
-    ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";")
+    ? (extSrc || ".EXE;.CMD;.BAT").split(";")
     : [""];
   for (const d of pathEnv.split(process.platform === "win32" ? ";" : ":")) {
     if (!d) continue;
@@ -517,7 +521,7 @@ export class GoalEngine {
 
   /* --- claude agent backend (whole-goal delegation) --- */
   async runClaudeBackend() {
-    let claudeBin = which("claude");
+    let claudeBin = which("claude", this.env);
     if (!claudeBin) {
       // claude self-updates can break the PATH symlink (npm native-binary
       // distribution) — probe common install locations; the in-package
@@ -791,13 +795,13 @@ export class GoalEngine {
       } catch { /* ignore */ }
       const tools = {};
       for (const t of ["git", "make", "gcc", "python3", "node", "docker", "adb"]) {
-        tools[t] = Boolean(which(t));
+        tools[t] = Boolean(which(t, this.env));
       }
       facts.tools = tools;
       // agent/ZCode-Server detection (capability reporting)
       const agents = {};
-      agents.claude = Boolean(which("claude"));
-      agents.codex = Boolean(which("codex"));
+      agents.claude = Boolean(which("claude", this.env));
+      agents.codex = Boolean(which("codex", this.env));
       const zs = {
         installed: existsSync(join(homedir(), ".zcode", "server")),
         version: null, running: false, pid: null,

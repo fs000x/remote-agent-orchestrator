@@ -9,13 +9,14 @@
  * `rao server`).
  */
 import { connect } from "node:net";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { hostname } from "node:os";
 import { fileURLToPath } from "node:url";
+import { isAbsPath } from "./protocol.js";
 import {
   detectAgents, injectAgent, uninstallAgent, SUPPORTED_AGENTS,
 } from "./agents.js";
@@ -37,7 +38,8 @@ import {
   type ServerPaths,
 } from "./registry/server.js";
 import {
-  defaultServerConfigPath, defaultServerDataDir, installService, serviceControl, uninstallService,
+  defaultServerConfigPath, defaultServerDataDir, installService, resolveServiceUser, serviceControl,
+  uninstallService,
   type ServiceReport, type ServiceRole,
 } from "./service/installers.js";
 import { runDoctorReport } from "./core/doctor.js";
@@ -476,19 +478,40 @@ async function cmdServiceInstall(opts: {
   home?: string; dryRun?: boolean; taskName?: string;
 }): Promise<number> {
   const role: ServiceRole = opts.role === "server" ? "server" : "node";
-  const user = process.env.USER ?? process.env.USERNAME ?? "";
+  let user = "";
+  if (role === "node") {
+    const resolved = resolveServiceUser(process.env, {
+      platform: process.platform,
+      ...(opts.account ? { account: opts.account } : {}),
+    });
+    if (!resolved.user) {
+      process.stderr.write(`[rao] ${resolved.error}\n`);
+      return 1;
+    }
+    user = resolved.user;
+  }
   // --home points this CLI at the node's state directory too (config and
   // the env snapshot live there), not only the unit's ExecStart
   if (opts.home && role === "node") process.env.RAO_STATE_DIR = resolve(opts.home);
   const stateDir = opts.home ?? statePaths().root;
+  const absStateDir = resolve(stateDir);
+  const isRootPosix = process.platform !== "win32"
+    && typeof process.getuid === "function" && process.getuid() === 0;
+  const handBackStateDir = (): void => {
+    if (!isRootPosix || !user) return;
+    try {
+      execFileSync("chown", ["-R", user, absStateDir], { stdio: "ignore" });
+    } catch (err) {
+      process.stderr.write(`[rao] warning: chown -R ${user} ${absStateDir} failed: ${String((err as Error)?.message ?? err)}\n`);
+    }
+  };
   const cliPath = selfCliEntry();
   if (role === "node") {
     let cfg;
     try {
       cfg = await loadConfig();
     } catch (err) {
-      process.stderr.write(`[rao] ${String((err as Error)?.message ?? err)}
-`);
+      process.stderr.write(`[rao] ${String((err as Error)?.message ?? err)}\n`);
       return 1;
     }
     // the installer runs in the user's shell: capture PATH (+PATHEXT) for
@@ -505,19 +528,37 @@ async function cmdServiceInstall(opts: {
         return 1;
       }
     }
+    // write managedBy BEFORE the manager starts the unit (so a root-written
+    // config is chowned by the installer before launchd/systemd runs the
+    // core); a failed install restores the previous value below
+    const previousManagedBy = cfg.core.managedBy;
     if (!opts.dryRun) {
       cfg.core.managedBy = "service";
       await saveConfig(cfg);
     }
     const report = await installService({
-      role: "node", platform: process.platform, stateDir, cliPath,
+      role: "node", platform: process.platform, stateDir: absStateDir, cliPath,
       user, at: opts.at === "startup" ? "startup" : "logon", account: opts.account,
-      dryRun: opts.dryRun === true, isRoot: typeof process.getuid === "function" && process.getuid() === 0,
+      dryRun: opts.dryRun === true, isRoot: isRootPosix,
       ...(opts.taskName ? { taskName: opts.taskName } : {}),
     });
     printServiceReport(report, opts.dryRun === true);
-    if (!report.ok) return 1;
-    if (!opts.dryRun && role === "node") {
+    if (!report.ok) {
+      if (!opts.dryRun) {
+        // a failed install must not leave managedBy=service behind (it would
+        // break `rao start`), nor leave root-owned files from saveEnvSnapshot
+        if (previousManagedBy !== "service") {
+          cfg.core.managedBy = previousManagedBy;
+          try { await saveConfig(cfg); } catch { /* best effort */ }
+        }
+        handBackStateDir();
+      }
+      return 1;
+    }
+    if (!opts.dryRun) {
+      // root installs (macOS LaunchDaemon) already chowned the state dir
+      // before bootstrap; repeat here as a safety net for other POSIX paths
+      handBackStateDir();
       const core = await waitCore(5000);
       if (core) process.stdout.write(`rao core ${core.version} is running under the service manager (pid ${core.pid ?? "?"})\n`);
       else process.stdout.write("service installed; the core did not answer yet (check `rao doctor` or the service status)\n");
@@ -846,7 +887,10 @@ async function cmdRun(device: string, command: string, timeoutMs: number): Promi
     const res = await apiFetch(core, "/api/devices");
     const body = await res.json() as { data?: { devices?: Array<Record<string, unknown>> } };
     const d = body.data?.devices?.find((x) => x.id === device);
-    if (typeof d?.workspace === "string" && d.workspace) workspace = d.workspace;
+    // a v2 node advertises an absolute default workspace; a stale/foreign
+    // value like "~/work" must not fail the goal schema — omit it and let
+    // the executor fall back to its own default instead
+    if (typeof d?.workspace === "string" && d.workspace && isAbsPath(d.workspace)) workspace = d.workspace;
   } catch { /* optional */ }
 
   const goal: Record<string, unknown> = {

@@ -225,8 +225,11 @@ journalctl --user -u rao-core -f
   普通用户的 LaunchAgent 受 TN3179 本地网络隐私限制，server 不在同网段时给
   系统放行（见 DESIGN-V2 §13.3）。
 - 以 root 执行 `rao service install`：安装 **LaunchDaemon**
-  `/Library/LaunchDaemons/com.rao.core.plist`（`UserName` 为当前用户，`RunAtLoad`、
-  `KeepAlive`）。
+  `/Library/LaunchDaemons/com.rao.core.plist`（`UserName` 取 `SUDO_USER` 或
+  `--account`，绝不再回落为 root；`RunAtLoad`、`KeepAlive`）。安装器会先
+  `bootout` 旧任务、把状态目录属主交还给运行用户再 `bootstrap`；`rao status/start/
+  restart` 会自动探测 `system` 域并提示需要 `sudo`。找不到登录用户时直接报错，
+  需从该用户 shell 执行 `sudo rao service install` 或显式 `--account <user>`。
 - `rao doctor` 会提示白名单里的受保护目录（Desktop/Documents/Downloads）、
   LaunchAgent + 同网段 server，以及链路 `EHOSTUNREACH` 的本地网络隐私签名。
 - **macOS 的安装、持久在线与本地网络隐私均未在本机验证**（等 CI 与真机），

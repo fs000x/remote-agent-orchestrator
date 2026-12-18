@@ -11,6 +11,17 @@ const fmtTime = (v: unknown): string => {
   return new Date(n).toLocaleString();
 };
 
+/** audit entries carry an ISO-8601 UTC timestamp (`new Date().toISOString()`);
+ *  show it in the viewer's local timezone like every other time on the page */
+const fmtAuditTime = (ts: unknown): string => {
+  if (typeof ts === "string") {
+    const t = Date.parse(ts);
+    if (Number.isFinite(t)) return new Date(t).toLocaleString();
+    return ts;
+  }
+  return fmtTime(ts);
+};
+
 export function ServerPage(props: { onError: (s: string) => void }) {
   const [overview, setOverview] = useState<Record<string, unknown> | null>(null);
   const [nodes, setNodes] = useState<Array<Record<string, unknown>>>([]);
@@ -209,7 +220,7 @@ export function ServerPage(props: { onError: (s: string) => void }) {
           <tbody>
             {auditRows.map((r, i) => (
               <tr key={i}>
-                <td class="small mono">{typeof r.ts === "string" ? r.ts : fmtTime(Date.parse(String(r.ts ?? "")) || Number(r.ts))}</td>
+                <td class="small mono">{fmtAuditTime(r.ts)}</td>
                 <td class="mono small">{String(r.event ?? "")}</td>
                 <td class="mono small">{String(r.detail)}</td>
               </tr>

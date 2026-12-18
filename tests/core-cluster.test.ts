@@ -19,6 +19,7 @@ import { loadCredentials, saveCredentials } from "../src/core/credentials.js";
 import { Logger } from "../src/core/log.js";
 import { statePaths } from "../src/core/paths.js";
 import { LocalApi } from "../src/core/http.js";
+import { normalizePath } from "../src/core/policy.js";
 import { x25519Generate } from "../src/runtime/noise.mjs";
 
 let root: string;
@@ -142,7 +143,7 @@ describe("two cores, one server", () => {
     await waitFor(() => Boolean(a.registry.get("exec-b")), 3000, "exec-b in the directory");
     const devices = await a.listDevices();
     expect(devices.find((d) => d.id === "exec-b")).toMatchObject({
-      id: "exec-b", workspace: wsB, online: true,
+      id: "exec-b", workspace: normalizePath(wsB), online: true,
       execution: { executor: true, initiator: false },
     });
     expect(a.registry.get("init-a")).toBeUndefined(); // a node does not list itself

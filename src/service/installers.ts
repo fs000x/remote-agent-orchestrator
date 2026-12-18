@@ -60,6 +60,54 @@ export interface ArtifactOptions {
 
 /** "/" joins for the unix-shaped artifacts, so their snapshots do not change with the host OS */
 const unixJoin = (...parts: string[]): string => parts.join("/").replace(/\/+/g, "/");
+
+/** The account a node's core service runs as.
+ *
+ *  sudo resets USER/LOGNAME to root and keeps only SUDO_USER (the invoking
+ *  account). Trusting $USER there installed a LaunchDaemon with
+ *  `UserName root`: the node then ran as root, and a root `rao service
+ *  install` rewrote `~/.rao/core/{config,env}.json` as 0600 root-owned so the
+ *  user's own CLI could no longer read them. A node service must never run as
+ *  root: a macOS LaunchDaemon runs as SUDO_USER, and a Linux node is a user
+ *  unit so a missing login user is refused outright. */
+export function resolveServiceUser(
+  env: NodeJS.ProcessEnv = process.env,
+  opts: { platform?: NodeJS.Platform; account?: string; isRoot?: boolean } = {},
+): { user: string; error?: string } {
+  const platform = opts.platform ?? process.platform;
+  const isRoot = opts.isRoot ?? (typeof process.getuid === "function" && process.getuid() === 0);
+  const explicit = (opts.account ?? "").trim();
+  if (explicit) {
+    if (platform !== "win32" && explicit === "root") {
+      return { user: "", error: "a node service must not run as root: pass --account <non-root user>" };
+    }
+    return { user: explicit };
+  }
+  if (!isRoot) {
+    let name = "";
+    try { name = userInfo().username; } catch { /* fall back to env */ }
+    const user = (env.USER ?? env.USERNAME ?? name ?? "").trim();
+    if (user && user !== "root") return { user };
+    return {
+      user: "",
+      error: "cannot determine the current user; pass --account <user>",
+    };
+  }
+  const sudoUser = (env.SUDO_USER ?? "").trim();
+  if (sudoUser && sudoUser !== "root") return { user: sudoUser };
+  if (platform === "darwin") {
+    return {
+      user: "",
+      error: "installing a node LaunchDaemon as root needs the login user: " +
+        "run `sudo rao service install` from that user's shell, or pass --account <user>",
+    };
+  }
+  return {
+    user: "",
+    error: "a node service must run as the login user, not root: run `rao service install` without sudo " +
+      "(or pass --account <user>)",
+  };
+}
 const quoteArg = (s: string): string => (/\s/.test(s) ? `"${s}"` : s);
 const xmlEscape = (s: string): string =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -263,11 +311,17 @@ export async function installService(ctx: ServiceContext): Promise<ServiceReport
   const serverConfig = ctx.serverConfig ?? defaultServerConfigPath(platform);
   const base: ArtifactOptions = { nodeBin, cliPath, stateDir, dataDir, serverConfig };
   const report: ServiceReport = { role, platform, artifacts: [], actions: [], notes: [], ok: true };
-  const write = (path: string, content: string): void => {
+  const write = (path: string, content: string): boolean => {
     report.artifacts.push({ path, content });
-    if (!ctx.dryRun) {
+    if (ctx.dryRun) return true;
+    try {
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, content, "utf8");
+      return true;
+    } catch (err) {
+      report.ok = false;
+      report.error = `cannot write ${path}: ${(err as Error)?.message ?? err}`;
+      return false;
     }
   };
   const run = async (cmd: string, args: string[]): Promise<boolean> => {
@@ -281,20 +335,29 @@ export async function installService(ctx: ServiceContext): Promise<ServiceReport
     }
     return true;
   };
+  /** re-installing over an existing launchd job: `bootstrap` fails with
+   *  "Bootstrap failed: 5: Input/output error" while the label is loaded,
+   *  so tear the old job down first ("not loaded" is not an error) */
+  const bootout = async (domain: string, label: string): Promise<void> => {
+    report.actions.push(`launchctl bootout ${domain}/${label} (if loaded)`);
+    if (ctx.dryRun) return;
+    try { await exec("launchctl", ["bootout", `${domain}/${label}`]); } catch { /* not loaded */ }
+  };
 
   if (platform === "linux") {
     if (role === "node") {
       const unit = unixJoin(home, ".config", "systemd", "user", "rao-core.service");
-      write(unit, systemdUserUnit(base));
-      if (await run("systemctl", ["--user", "daemon-reload"])) {
-        await run("systemctl", ["--user", "enable", "--now", "rao-core.service"]);
+      if (write(unit, systemdUserUnit(base))) {
+        if (await run("systemctl", ["--user", "daemon-reload"])) {
+          await run("systemctl", ["--user", "enable", "--now", "rao-core.service"]);
+        }
       }
       report.notes.push(`logout persistence: sudo loginctl enable-linger ${ctx.user ?? userInfo().username}`);
       return report;
     }
     const user = ctx.user ?? "rao";
     const unit = "/etc/systemd/system/rao-server.service";
-    write(unit, systemdServerUnit({ ...base, user }));
+    if (!write(unit, systemdServerUnit({ ...base, user }))) return report;
     if (!ctx.dryRun) {
       const has = await exec("id", ["-u", user]);
       if (has.code !== 0) {
@@ -317,21 +380,29 @@ export async function installService(ctx: ServiceContext): Promise<ServiceReport
       const user = ctx.user ?? userInfo().username;
       if (ctx.isRoot) {
         const plist = "/Library/LaunchDaemons/com.rao.core.plist";
-        write(plist, launchdPlist({ ...base, role: "node", label: "com.rao.core", userName: user }));
+        if (!write(plist, launchdPlist({ ...base, role: "node", label: "com.rao.core", userName: user }))) return report;
+        // a root `rao service install` wrote config.json / env.json as root
+        // (0600); the LaunchDaemon runs as `user` and must be able to read
+        // them — hand the state dir back before launchd starts the core
+        if (user) await run("chown", ["-R", user, stateDir]);
+        await bootout("system", "com.rao.core");
         await run("launchctl", ["bootstrap", "system", plist]);
       } else {
         const plist = unixJoin(home, "Library", "LaunchAgents", "com.rao.core.plist");
-        write(plist, launchdPlist({ ...base, role: "node", label: "com.rao.core", userName: null }));
-        await run("launchctl", ["bootstrap", `gui/${process.getuid?.() ?? 501}`, plist]);
+        if (!write(plist, launchdPlist({ ...base, role: "node", label: "com.rao.core", userName: null }))) return report;
+        const uid = process.getuid?.() ?? 501;
+        await bootout(`gui/${uid}`, "com.rao.core");
+        await run("launchctl", ["bootstrap", `gui/${uid}`, plist]);
         report.notes.push("installed as a LaunchAgent (not root); a LaunchDaemon needs root (DESIGN-V2 §13.3)");
       }
       return report;
     }
     const user = ctx.user ?? "rao";
     const plist = "/Library/LaunchDaemons/com.rao.server.plist";
-    write(plist, launchdPlist({ ...base, role: "server", label: "com.rao.server", userName: user }));
+    if (!write(plist, launchdPlist({ ...base, role: "server", label: "com.rao.server", userName: user }))) return report;
     await run("chown", ["-R", user, dataDir]);
     await run("chmod", ["0644", serverConfig]);
+    await bootout("system", "com.rao.server");
     await run("launchctl", ["bootstrap", "system", plist]);
     return report;
   }
@@ -340,11 +411,17 @@ export async function installService(ctx: ServiceContext): Promise<ServiceReport
   const taskName = ctx.taskName ?? (role === "server" ? "rao-server" : "rao-core");
   const xml = windowsTaskXml({ ...base, role, taskName, at: ctx.at, account: ctx.account });
   const xmlPath = join(role === "server" ? dataDir : stateDir, "service", `${taskName}.xml`);
-  write(xmlPath, xml);
+  if (!write(xmlPath, xml)) return report;
   if (!ctx.dryRun) {
     // schtasks /XML wants the UTF-16 form the Task Scheduler itself exports
-    const { writeFileSync: writeUtf16 } = await import("node:fs");
-    writeUtf16(xmlPath, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(xml, "utf16le")]));
+    try {
+      const { writeFileSync: writeUtf16 } = await import("node:fs");
+      writeUtf16(xmlPath, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(xml, "utf16le")]));
+    } catch (err) {
+      report.ok = false;
+      report.error = `cannot write ${xmlPath}: ${(err as Error)?.message ?? err}`;
+      return report;
+    }
   }
   if (await run("schtasks", ["/Create", "/TN", taskName, "/XML", xmlPath, "/F"])) {
     if (role === "server") {
@@ -426,7 +503,11 @@ export async function uninstallService(ctx: ServiceContext): Promise<ServiceRepo
 export async function serviceControl(
   role: ServiceRole,
   action: "start" | "stop" | "restart" | "status",
-  ctx: { platform?: NodeJS.Platform; exec?: ExecFn; taskName?: string; dryRun?: boolean } = {},
+  ctx: {
+    platform?: NodeJS.Platform; exec?: ExecFn; taskName?: string; dryRun?: boolean;
+    /** override the uid used for the macOS gui domain (tests) */
+    uid?: number; isRoot?: boolean;
+  } = {},
 ): Promise<ExecResult & { ok: boolean }> {
   const platform = ctx.platform ?? process.platform;
   const exec = ctx.exec ?? execFileFn;
@@ -443,11 +524,46 @@ export async function serviceControl(
     return { ...r, ok: r.code === 0 };
   }
   if (platform === "darwin") {
-    const domain = role === "server" ? "system" : `gui/${process.getuid?.() ?? 501}`;
-    const label = role === "server" ? "com.rao.server" : "com.rao.core";
-    const args = action === "status" ? ["print", `${domain}/${label}`]
-      : action === "stop" ? ["bootout", `${domain}/${label}`]
-        : ["kickstart", ...(action === "restart" ? ["-k"] : []), `${domain}/${label}`];
+    if (role === "server") {
+      const args = action === "status" ? ["print", "system/com.rao.server"]
+        : action === "stop" ? ["bootout", "system/com.rao.server"]
+          : ["kickstart", ...(action === "restart" ? ["-k"] : []), "system/com.rao.server"];
+      const r = await exec("launchctl", args);
+      return { ...r, ok: r.code === 0 };
+    }
+    // a node is either a per-user LaunchAgent (gui/<uid>) or, when installed
+    // with sudo, a system LaunchDaemon. A LaunchDaemon lives in the `system`
+    // domain — asking gui/<uid> for it fails with "Could not find service",
+    // which used to break `rao restart`/`rao status` on every such node.
+    const uid = ctx.uid ?? process.getuid?.() ?? 501;
+    const gui = `gui/${uid}`;
+    const isRoot = ctx.isRoot ?? (typeof process.getuid === "function" && process.getuid() === 0);
+    // discover the domain the job is actually registered in
+    let domain: string | null = null;
+    let last: ExecResult = { code: 1, out: "", err: "com.rao.core is not registered with launchd" };
+    for (const d of [gui, "system"]) {
+      const r = await exec("launchctl", ["print", `${d}/com.rao.core`]);
+      if (r.code === 0) { domain = d; break; }
+      last = r;
+    }
+    if (!domain) {
+      if (action === "status") return { ...last, ok: false };
+      return {
+        code: 1, out: "", ok: false,
+        err: "com.rao.core is not registered with launchd; run `rao service install` first",
+      };
+    }
+    if (domain === "system" && !isRoot && action !== "stop") {
+      // system-domain jobs (LaunchDaemon) can only be started/stopped by root
+      return {
+        code: 1, out: "", ok: false,
+        err: "this node is a macOS LaunchDaemon (system domain); run with sudo: " +
+          `\`sudo rao ${action === "status" ? "status" : action}\``,
+      };
+    }
+    const args = action === "status" ? ["print", `${domain}/com.rao.core`]
+      : action === "stop" ? ["bootout", `${domain}/com.rao.core`]
+        : ["kickstart", ...(action === "restart" ? ["-k"] : []), `${domain}/com.rao.core`];
     const r = await exec("launchctl", args);
     return { ...r, ok: r.code === 0 };
   }

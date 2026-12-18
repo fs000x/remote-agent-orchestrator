@@ -233,6 +233,10 @@ describe("local UI", () => {
     expect(screen.getByText("dev-host / alice / /work")).toBeTruthy();
     expect(screen.getByText("g-abc")).toBeTruthy();
     expect(screen.getByText("server_started")).toBeTruthy();
+    // audit ts is UTC ISO-8601; the table renders it in local time like the
+    // other timestamps on the page (not as the raw "...Z" string)
+    expect(screen.getByText(new Date("2026-12-14T13:33:38.226Z").toLocaleString())).toBeTruthy();
+    expect(screen.queryByText("2026-12-14T13:33:38.226Z")).toBeNull();
 
     fireEvent.input(screen.getByPlaceholderText("exec-box"), { target: { value: "exec-2" } });
     fireEvent.click(screen.getByRole("button", { name: "签发" }));

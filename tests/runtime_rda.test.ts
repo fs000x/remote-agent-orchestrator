@@ -334,6 +334,32 @@ describe("GoalEngine embedded", () => {
     expect(extra.status).toBe("ok");
   });
 
+  it("claude backend finds claude via the executor env snapshot, not only process.env.PATH", async () => {
+    // a core started by launchd/systemd has a minimal PATH; the snapshot is
+    // what makes `claude` (and other tools) findable. Simulate: PATH without
+    // the fake bin dir, snapshot with it. (The fake CLI is a POSIX sh script.)
+    if (process.platform === "win32") return;
+    const { mkdirSync, chmodSync, writeFileSync } = await import("node:fs");
+    const fakeBin = join(dir, "fakebin");
+    mkdirSync(fakeBin, { recursive: true });
+    const fakeClaude = join(fakeBin, "claude");
+    writeFileSync(fakeClaude, "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"env-snapshot-ok\"}'\n");
+    chmodSync(fakeClaude, 0o755);
+    const events: any[] = [];
+    const engine = new GoalEngine({
+      protocol: "rao/1", goalId: "g-claude-env", deviceId: "x",
+      objective: "reply ok", agent: "claude", workspace: dir,
+    } as any, {
+      sink: (e) => events.push(e),
+      env: { PATH: fakeBin, ...(process.env.PATHEXT ? { PATHEXT: process.env.PATHEXT } : {}) },
+    });
+    const code = await engine.run();
+    const res = events.find((e) => e.kind === "result")?.data;
+    expect(res?.status).toBe("success");
+    expect(String(res?.summary)).toContain("env-snapshot-ok");
+    expect(code).toBe(0);
+  });
+
   it("goal deadline passes between steps → timeout", async () => {
     // deadline enforcement (like Python) happens at the top of the step
     // loop: quick successful steps until the wall clock passes the budget

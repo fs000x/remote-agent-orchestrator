@@ -93,6 +93,15 @@ export function isInside(child: string, root: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
+/** the workspace a node advertises in its caps (the server directory shows
+ *  it to initiators, and `rao run` copies it into goal.workspace). It must
+ *  be an absolute path: the executor's `default`/`allow[0]` may be written
+ *  with `~`, and that would fail the goal schema on the initiator side. */
+export function advertisedWorkspace(cfg: ExecutorPolicyConfig, home = homedir()): string {
+  const raw = (cfg.workspace.default || cfg.workspace.allow[0] || "").trim();
+  return raw ? normalizePath(raw, home) : "";
+}
+
 export class ExecutorPolicy {
   private readonly allow: string[];
   private readonly def: string;
