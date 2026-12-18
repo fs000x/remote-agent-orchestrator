@@ -400,15 +400,19 @@ server 侧每 30 秒向各连接发一次 ping，90 秒无 pong 判离线，管�
 
 | op | 入参 | 说明 |
 |---|---|---|
-| `overview` | 无 | 版本、指纹、节点数、在线数、运行时长 |
-| `nodes.list` | 无 | 全部节点：角色、在线、版本、最后活跃、是否撤销、公钥指纹 |
+| `overview` | 无 | 版本、指纹、节点数、在线数、运行时长、对外地址 |
+| `dashboard` | `n`（可选） | 只读聚合：`overview` + `nodes.list` + `bundles.list` + `goals.list` + `audit.tail`（Web 管理页轮询用） |
+| `nodes.list` | 无 | 全部节点：角色、在线、peer、版本、最后活跃、是否撤销、能力、公钥指纹 |
 | `nodes.revoke` | `nodeId` | 断链、标记撤销、写拒绝名单 |
 | `bundles.create` | `nodeId`、`roles`、`ttlSec` | 返回 bundle 文本，token 只出现这一次 |
 | `bundles.list`、`bundles.revoke` | `bundleId` | 未使用的 bundle |
 | `goals.list` | 无 | 台账 |
-| `audit.tail` | `n` | 最近 n 条审计 |
+| `audit.tail` | `n` | 最近 n 条审计（从文件尾部按块读取，不加载整个文件） |
 
-角色不符一律 `ROLE_DENIED` 并写审计。所有管理操作写审计（§14.3）。
+角色不符一律 `ROLE_DENIED` 并写审计。变更型操作（`nodes.revoke`、
+`bundles.create`、`bundles.revoke`）成功写审计；只读查询（`overview`、
+`dashboard`、`nodes.list`、`bundles.list`、`goals.list`、`audit.tail`）成功
+不写审计（避免 Web 轮询冲掉真实审计），失败仍写审计（§14.3、§19.7）。
 
 管理操作里只有 `bundles.create` 不幂等，重试会多签一张。它以 `adminReqId`
 去重：10 分钟内同一个 `adminReqId` 返回同一个结果。其余管理操作本身幂等，
@@ -1710,6 +1714,29 @@ GitHub 上实际运行。
 `feature/v1.1.9-p0-hardening` 分支同步补上同源的 `list-nodes` 角色门槛（仅
 `initiate` 可读目录，execute-only 返回 `ROLE_DENIED`；对应测试调整并新增），
 提交 `a0d6b83` 已推送。
+
+### 19.7 main 跟进修复（2026-12-18）
+
+先将最新代码（`24d5fae`）fast-forward 合入 `main` 并切换在 `main` 上开发，
+随后修复代码评审新发现的三项问题。Windows 与 Linux（Ubuntu 20.04，Node
+20.20.2）均为 **277 个用例**（26 文件）全绿；三个进程闸门全部 PASS；CSP 构建
+检查通过。
+
+| 评审项 | 确认与修复 |
+|---|---|
+| P2 管理页轮询写爆审计并挤掉真实审计 | 确认：`handleAdmin` 对每个成功的 admin op 写 `admin` 审计，而 Web「Server 管理」每 5 s 并发调用 5 个只读查询（约 13 MB/天、轮转 5 份不到一天被填满）；`AuditLog.tail` 每次 `readFileSync` 整个最多 10 MB 文件。修复：① 只读 op（`overview`/`dashboard`/`nodes.list`/`bundles.list`/`goals.list`/`audit.tail`）成功不写审计，失败与 `admin_denied` 仍写；变更型 op（`nodes.revoke`、`bundles.create`、`bundles.revoke`）保持写审计；② 新增只读聚合 op `dashboard` 一次返回 overview/nodes/bundles/goals/audit，Web 管理页改用 `dashboard` 并把轮询间隔放宽到 **15 s**（手动刷新仍可用）；③ `AuditLog.tail` 改为从文件尾部按 64 KB 块倒读（最多 8 MB，达到 `n+1` 个换行即停），只解析最后 n 行。 |
+| P3 配置页空 initiators 被保存为 `[]`（拒绝所有发起方） | 确认：`parseExecutorForm` 把空输入映射为 `[]`，而 `initiators: []` 表示 nobody。修复：空输入按安全默认 `"*"` 处理；显式输入 `none`（不区分大小写）才保存为 `[]`；`formFromConfig` 遇到已有 `[]` 在输入框显示 `none`，避免打开旧配置点保存时语义漂移；标签与说明写明「*=全部，none=全部拒绝，或逗号分隔 nodeId；留空按 *」。组件测试覆盖 `[] → none → []` 与清空 → `*`。 |
+| P3 executor `status`/`attach`/重复 goal 不校验 initiatorId | 确认：请求帧没有发起方身份，executor 直接回放事件。修复：server 转发给执行端的 `inject`/`status`/`attach` 帧补上调用方 `initiatorId`（`goal` 信封已有）；executor 对 `ExecRecord.initiatorId` 逐一校验：`attach` 不匹配返回 `error{code:GOAL_CONFLICT}` 且不发送 `attached`/事件，`status` 不匹配返回 `error{code:ROLE_DENIED}`，`inject` 不匹配返回 `receipt dropped: "not your goal"`，重复 `goal` 不匹配返回 `goal_rejected{code:GOAL_CONFLICT}` 且不重放；server 的 pendingAttach 错误应答沿用执行端返回的 `code`。单测覆盖正确发起方仍可回放、入侵者拿不到事件。 |
+
+验证：
+
+- 新增 `tests/audit.test.ts`（2000 行跨块尾部读取、无尾换行文件）；`tests/server-v2.test.ts`
+  新增只读不审计/`dashboard`/变更审计与非只读断言；`tests/executor.test.ts` 新增
+  归属拒绝测试；`tests/core-cluster.test.ts` 调整审计断言并验证 `bundles.create`
+  仍被审计；`web/src/app.test.tsx` 增至 10 个测试。
+- 真实 server 冒烟：临时 `rao server init` + 前台 server，连续执行
+  `rao server status` / `nodes` / `audit`（只读）后 `audit.log` 的 `admin` 条目为
+  0；执行 `rao server bundle`（变更）后为 1，记录为 `op:"bundles.create"`。
 
 ---
 

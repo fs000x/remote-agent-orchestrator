@@ -37,7 +37,10 @@ export function formFromConfig(cfg: ConfigShape): ExecutorForm {
   const allow = (ex.workspace?.allow ?? []).join("\n");
   const def = ex.workspace?.default ?? "";
   const initiators = ex.initiators === "*" || ex.initiators === undefined
-    ? "*" : ex.initiators.join(", ");
+    ? "*"
+    : ex.initiators.length === 0
+      ? "none" // [] means "nobody": show it explicitly instead of an empty box
+      : ex.initiators.join(", ");
   const env = ex.env && Object.keys(ex.env).length ? JSON.stringify(ex.env, null, 2) : "";
   return {
     allow,
@@ -67,8 +70,10 @@ export function parseExecutorForm(form: ExecutorForm): {
   const def = form.def.trim();
   const raw = form.initiators.trim();
   let initiators: "*" | string[];
-  if (raw === "*") initiators = "*";
-  else if (!raw) initiators = [];
+  // blank is the safe default ("allow all"), not "nobody"; denying everyone
+  // must be typed explicitly as `none` (shown as such when config has [])
+  if (raw === "" || raw === "*") initiators = "*";
+  else if (raw.toLowerCase() === "none") initiators = [];
   else initiators = raw.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
   const max = Number(form.max);
   if (!Number.isInteger(max) || max < 0) return { error: "maxConcurrentGoals 必须是非负整数" };
@@ -191,7 +196,7 @@ export function ConfigPage(props: { node: Record<string, unknown> | null; onErro
                 <input value={form.def} onInput={(e) => set("def", (e.target as HTMLInputElement).value)}
                   placeholder="goal 未指定 workspace 时使用" />
               </label>
-              <label>允许的发起方（* 或逗号分隔 nodeId）
+              <label>允许的发起方（*=全部，none=全部拒绝，或逗号分隔 nodeId；留空按 *）
                 <input value={form.initiators} onInput={(e) => set("initiators", (e.target as HTMLInputElement).value)}
                   placeholder="*" />
               </label>
@@ -220,7 +225,7 @@ export function ConfigPage(props: { node: Record<string, unknown> | null; onErro
               <button type="button" onClick={() => void load()}>重新加载</button>
               {msg ? <span class="msg">{msg}</span> : null}
             </div>
-            <p class="muted">workspace 白名单只是防误派发的守卫，不是沙箱或隔离；shell 步骤仍以当前用户执行任意命令。initiators 为空数组时拒绝所有发起方。</p>
+            <p class="muted">workspace 白名单只是防误派发的守卫，不是沙箱或隔离；shell 步骤仍以当前用户执行任意命令。发起方填 none 保存为 []（拒绝所有发起方）；留空按 * 处理。</p>
           </form>
         )}
       </Panel>

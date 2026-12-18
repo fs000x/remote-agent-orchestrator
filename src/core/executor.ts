@@ -266,9 +266,21 @@ export class Executor {
   }
 
   /** dedupe (§6.4): a running goal is accepted again and stays subscribed on
-   *  the same link; a finished one is answered with its terminal state */
+   *  the same link; a finished one is answered with its terminal state.
+   *  Only the original initiator may get the replay — another node that
+   *  learned the goalId must not receive someone else's events. */
   private answerExisting(rec: ExecRecord, initiatorId: string | null): void {
     const goalId = rec.goalId;
+    if (!this.sameInitiator(rec, initiatorId)) {
+      this.log("warn", "duplicate goal rejected: initiator mismatch", {
+        goalId, initiatorId, recorded: rec.initiatorId,
+      });
+      this.opts.send({
+        type: "goal_rejected", goalId, code: ErrorCode.GoalConflict,
+        reason: "goalId belongs to another initiator",
+      });
+      return;
+    }
     this.opts.send({ type: "goal_accepted", goalId, initiatorId });
     if (rec.status !== "running") {
       this.replayRecord(rec);
@@ -276,6 +288,10 @@ export class Executor {
         type: "goal_status", goalId, status: rec.status, exit: rec.exitCode ?? 0,
       });
     }
+  }
+
+  private sameInitiator(rec: ExecRecord, requester: unknown): boolean {
+    return typeof requester === "string" && requester === rec.initiatorId;
   }
 
   private errorEvent(goalId: string, message: string): RaoEvent {
@@ -321,10 +337,18 @@ export class Executor {
     const live = this.goals.get(goalId);
     if (!live) {
       const disk = this.readRecord(goalId);
+      if (disk && !this.sameInitiator(disk, msg.initiatorId)) {
+        this.opts.send({ type: "receipt", goalId, ack, queued: "dropped", reason: "not your goal" });
+        return;
+      }
       this.opts.send({
         type: "receipt", goalId, ack, queued: "dropped",
         reason: disk ? (disk.status === "running" ? "goal not active in memory" : "goal already finished") : "unknown goalId",
       });
+      return;
+    }
+    if (!this.sameInitiator(live.rec, msg.initiatorId)) {
+      this.opts.send({ type: "receipt", goalId, ack, queued: "dropped", reason: "not your goal" });
       return;
     }
     if (live.rec.status !== "running" || !live.engine) {
@@ -348,6 +372,12 @@ export class Executor {
       this.opts.send({ type: "error", goalId, message: "unknown goalId" });
       return;
     }
+    if (!this.sameInitiator(rec, msg.initiatorId)) {
+      this.opts.send({
+        type: "error", goalId, code: ErrorCode.RoleDenied, message: "not your goal",
+      });
+      return;
+    }
     this.opts.send({
       type: "goal_snapshot", goalId, status: rec.status,
       exit: rec.exitCode ?? 0, events: rec.events.slice(-50),
@@ -359,6 +389,13 @@ export class Executor {
     const rec = this.goals.get(goalId)?.rec ?? this.readRecord(goalId);
     if (!rec) {
       this.opts.send({ type: "error", goalId, message: "unknown goalId" });
+      return;
+    }
+    if (!this.sameInitiator(rec, msg.initiatorId)) {
+      this.opts.send({
+        type: "error", goalId, code: ErrorCode.GoalConflict,
+        message: "initiator mismatch on attach",
+      });
       return;
     }
     this.opts.send({

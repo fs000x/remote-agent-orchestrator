@@ -421,6 +421,10 @@ function validRoles(roles: unknown): roles is NodeRole[] {
 }
 
 const MAX_LEDGER_ENTRIES = 500;
+/** admin ops that only read state: successful calls are not audited */
+const READ_ONLY_ADMIN_OPS = new Set([
+  "overview", "dashboard", "nodes.list", "bundles.list", "goals.list", "audit.tail",
+]);
 
 export interface RegistryServerOptions {
   dataDir?: string;
@@ -1034,6 +1038,31 @@ export class RegistryServer {
     else conn.send({ type: "admin-reply", adminReqId, ok: false, error: dataOrError });
   }
 
+  private adminOverview(): Record<string, unknown> {
+    return {
+      version: RAO_VERSION, linkVersion: LINK_VERSION,
+      fingerprint: this.fingerprint, publicKey: this.pubB64,
+      nodes: this.nodes.size, online: this.conns.size,
+      startedAt: this.startedAt, uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
+      dataDir: this.dataDir, bind: `${parseHost(this.config.link.bind)}:${this.port}`,
+      publicAddress: this.publicAddress(),
+    };
+  }
+
+  private adminBundles(): Array<Record<string, unknown>> {
+    return [...this.bundles.entries()].map(([bundleId, b]) => ({
+      bundleId, nodeId: b.nodeId, roles: b.roles, exp: Math.floor(b.exp / 1000),
+      used: b.usedAt !== null, usedAt: b.usedAt, createdAt: b.createdAt,
+    }));
+  }
+
+  private adminGoals(): Array<Record<string, unknown>> {
+    return [...this.ledger.entries()].map(([goalId, e]) => ({
+      goalId, initiatorId: e.initiatorId, targetId: e.targetId, state: e.state,
+      dispatchedMs: e.dispatchedMs, lastUpdateMs: e.lastUpdateMs,
+    }));
+  }
+
   private handleAdmin(conn: Conn, msg: WrappedMsg): void {
     const op = String(msg.op ?? "");
     const adminReqId = msg.adminReqId;
@@ -1065,13 +1094,17 @@ export class RegistryServer {
       let data: unknown;
       switch (op) {
         case "overview":
+          data = this.adminOverview();
+          break;
+        case "dashboard":
+          // one read-only call for the Web admin page instead of five every
+          // few seconds (and none of these successful reads is audited)
           data = {
-            version: RAO_VERSION, linkVersion: LINK_VERSION,
-            fingerprint: this.fingerprint, publicKey: this.pubB64,
-            nodes: this.nodes.size, online: this.conns.size,
-            startedAt: this.startedAt, uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
-            dataDir: this.dataDir, bind: `${parseHost(this.config.link.bind)}:${this.port}`,
-            publicAddress: this.publicAddress(),
+            overview: this.adminOverview(),
+            nodes: this.nodesList(),
+            bundles: this.adminBundles(),
+            goals: this.adminGoals(),
+            audit: this.audit.tail(Number(params.n ?? 50)),
           };
           break;
         case "nodes.list":
@@ -1127,12 +1160,7 @@ export class RegistryServer {
           break;
         }
         case "bundles.list":
-          data = {
-            bundles: [...this.bundles.entries()].map(([bundleId, b]) => ({
-              bundleId, nodeId: b.nodeId, roles: b.roles, exp: Math.floor(b.exp / 1000),
-              used: b.usedAt !== null, usedAt: b.usedAt, createdAt: b.createdAt,
-            })),
-          };
+          data = { bundles: this.adminBundles() };
           break;
         case "bundles.revoke": {
           const bundleId = String(params.bundleId ?? "");
@@ -1146,12 +1174,7 @@ export class RegistryServer {
           break;
         }
         case "goals.list":
-          data = {
-            goals: [...this.ledger.entries()].map(([goalId, e]) => ({
-              goalId, initiatorId: e.initiatorId, targetId: e.targetId, state: e.state,
-              dispatchedMs: e.dispatchedMs, lastUpdateMs: e.lastUpdateMs,
-            })),
-          };
+          data = { goals: this.adminGoals() };
           break;
         case "audit.tail":
           data = { lines: this.audit.tail(Number(params.n ?? 50)) };
@@ -1159,7 +1182,11 @@ export class RegistryServer {
         default:
           throw new AdminError(ErrorCode.InvalidMessage, `unknown admin op: ${op || "(none)"}`);
       }
-      this.audit.write("admin", { op, nodeId: actor, ok: true, adminReqId: adminReqId ?? null });
+      // polling read-only ops must not flood the audit log; mutations are
+      // still audited, and failures/denials are audited below
+      if (!READ_ONLY_ADMIN_OPS.has(op)) {
+        this.audit.write("admin", { op, nodeId: actor, ok: true, adminReqId: adminReqId ?? null });
+      }
       this.replyAdmin(conn, adminReqId, true, data);
     } catch (err) {
       const code = err instanceof AdminError ? err.code : ErrorCode.InternalError;
@@ -1305,7 +1332,7 @@ export class RegistryServer {
       const payload = cmd === "route-cancel"
         ? { type: "cancel", reason: String(msg.reason ?? "user requested") }
         : (msg.payload ?? {});
-      if (!this.sendToConn(targetConn, { cmd: "inject", goalId: gid, payload, ack: msg.ack })) {
+      if (!this.sendToConn(targetConn, { cmd: "inject", goalId: gid, payload, ack: msg.ack, initiatorId: nodeId })) {
         this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `${entry.targetId} link write failed` });
         return;
       }
@@ -1328,7 +1355,7 @@ export class RegistryServer {
         this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `${entry.targetId} is offline` });
         return;
       }
-      if (!this.sendToConn(targetConn, { cmd: "status", goalId: gid })) {
+      if (!this.sendToConn(targetConn, { cmd: "status", goalId: gid, initiatorId: nodeId })) {
         this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `${entry.targetId} link write failed` });
         return;
       }
@@ -1354,7 +1381,7 @@ export class RegistryServer {
         return;
       }
       if (entry) {
-        if (!this.sendToConn(targetConn, { cmd: "attach", goalId: gid })) {
+        if (!this.sendToConn(targetConn, { cmd: "attach", goalId: gid, initiatorId: nodeId })) {
           this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `${target} link write failed` });
           return;
         }
@@ -1376,7 +1403,7 @@ export class RegistryServer {
       };
       pa.timer.unref?.();
       this.pendingAttaches.set(gid, pa);
-      if (!this.sendToConn(targetConn, { cmd: "attach", goalId: gid })) {
+      if (!this.sendToConn(targetConn, { cmd: "attach", goalId: gid, initiatorId: nodeId })) {
         clearTimeout(pa.timer);
         this.pendingAttaches.delete(gid);
         this.ack(conn, routeAckId, false, { code: ErrorCode.NodeOffline, reason: `${target} link write failed` });
@@ -1408,7 +1435,8 @@ export class RegistryServer {
         clearTimeout(pa.timer);
         this.pendingAttaches.delete(gid);
         this.ack(pa.conn, pa.routeAckId, false, {
-          code: ErrorCode.GoalNotFound, reason: String(frame.message ?? "unknown goalId"),
+          code: typeof frame.code === "string" ? frame.code : ErrorCode.GoalNotFound,
+          reason: String(frame.message ?? "unknown goalId"),
         });
       }
       if (entryMatches) {

@@ -461,6 +461,35 @@ describe("admin frames and local-admin (§6.5, §14.2)", () => {
     rawExec.close();
   });
 
+  it("read-only admin ops are not audited; dashboard aggregates them; mutations still audit", async () => {
+    const adminBundle = await mintBundle("admin-ro", ["admin"]);
+    const admin = await rawNoiseAdmin(adminBundle, newKey());
+    await admin.call("overview");
+    await admin.call("nodes.list");
+    await admin.call("bundles.list");
+    await admin.call("goals.list");
+    await admin.call("audit.tail", { n: 50 });
+    const dash = await admin.call("dashboard", { n: 50 });
+    expect(dash.ok).toBe(true);
+    expect(dash.data).toMatchObject({
+      overview: { fingerprint: server.fingerprint },
+      nodes: expect.any(Array),
+      bundles: expect.any(Array),
+      goals: expect.any(Array),
+      audit: expect.any(Array),
+    });
+    const readOps = new Set(["overview", "dashboard", "nodes.list", "bundles.list", "goals.list", "audit.tail"]);
+    const tail = (await admin.call("audit.tail", { n: 200 })).data.lines as Array<Record<string, unknown>>;
+    expect(tail.some((l) => l.event === "admin" && readOps.has(String(l.op)))).toBe(false);
+
+    // mutations are still audited
+    const created = await admin.call("bundles.create", { nodeId: "ro-mut", roles: ["execute"] });
+    expect(created.ok).toBe(true);
+    const tail2 = (await admin.call("audit.tail", { n: 200 })).data.lines as Array<Record<string, unknown>>;
+    expect(tail2.some((l) => l.event === "admin" && l.op === "bundles.create" && l.nodeId === "admin-ro")).toBe(true);
+    admin.close();
+  });
+
   it("adminReqId dedupe entries expire and are pruned (not kept forever)", async () => {
     const adminBundle = await mintBundle("admin-exp", ["admin"]);
     const admin = await rawNoiseAdmin(adminBundle, newKey());
@@ -522,7 +551,7 @@ describe("routing and the goal ledger (§6.4)", () => {
     const steerP = init.routeSteer("exec-2", "g-route", { type: "steer", message: "faster" });
     await waitFor(() => received.length === 2, 2000, "inject at the executor");
     const inject = received[1]!;
-    expect(inject).toMatchObject({ cmd: "inject", goalId: "g-route", payload: { type: "steer", message: "faster" } });
+    expect(inject).toMatchObject({ cmd: "inject", goalId: "g-route", payload: { type: "steer", message: "faster" }, initiatorId: "init-1" });
     exec.sendFrame({ type: "receipt", goalId: "g-route", ack: inject.ack, queued: "delivered" });
     expect(await steerP).toBe(true);
 
@@ -536,7 +565,7 @@ describe("routing and the goal ledger (§6.4)", () => {
     // status round trip
     const snapP = init.routeStatus("exec-2", "g-route", 1500);
     await waitFor(() => received.length === 4, 2000, "status at the executor");
-    expect(received[3]).toMatchObject({ cmd: "status", goalId: "g-route" });
+    expect(received[3]).toMatchObject({ cmd: "status", goalId: "g-route", initiatorId: "init-1" });
     exec.sendFrame({ type: "goal_snapshot", goalId: "g-route", status: "success", exit: 0, events: [ev] });
     expect(await snapP).toMatchObject({ type: "goal_snapshot", status: "success" });
     const goals = await adminCall("goals.list");
@@ -751,6 +780,7 @@ describe("routing and the goal ledger (§6.4)", () => {
     // rebuilds the entry from the executor's initiatorId
     const ch = init2.openChannel("g-rb");
     await init2.routeAttach("exec-rb", "g-rb");
+    expect(received.some((m) => m.cmd === "attach" && m.goalId === "g-rb" && m.initiatorId === "init-rb")).toBe(true);
     expect(await ch.waitEvent(0, 2000)).toMatchObject([{ kind: "started" }, 1]);
     const goals = (await adminCall("goals.list")).data.goals;
     expect(goals).toEqual([expect.objectContaining({

@@ -29,19 +29,21 @@ export function ServerPage(props: { onError: (s: string) => void }) {
 
   const load = async (silent = false) => {
     try {
-      const [ov, n, b, g, a] = await Promise.all([
-        remote<Record<string, unknown>>("overview"),
-        remote<{ nodes: Array<Record<string, unknown>> }>("nodes.list"),
-        remote<{ bundles: Array<Record<string, unknown>> }>("bundles.list"),
-        remote<{ goals: Array<Record<string, unknown>> }>("goals.list"),
-        remote<{ lines: Array<Record<string, unknown>> }>("audit.tail", { n: 50 }),
-      ]);
+      // one read-only dashboard call per refresh (not five separate admin
+      // ops); polling is 15 s and successful read-only ops are not audited
+      const d = await remote<{
+        overview: Record<string, unknown>;
+        nodes: Array<Record<string, unknown>>;
+        bundles: Array<Record<string, unknown>>;
+        goals: Array<Record<string, unknown>>;
+        audit: Array<Record<string, unknown>>;
+      }>("dashboard", { n: 100 });
       if (!mounted.current) return;
-      setOverview(ov);
-      setNodes(n.nodes ?? []);
-      setBundles(b.bundles ?? []);
-      setGoals(g.goals ?? []);
-      setAudit(a.lines ?? []);
+      setOverview(d.overview);
+      setNodes(d.nodes ?? []);
+      setBundles(d.bundles ?? []);
+      setGoals(d.goals ?? []);
+      setAudit(d.audit ?? []);
     } catch (e) {
       if (!silent && mounted.current) props.onError(errText(e));
     }
@@ -50,7 +52,7 @@ export function ServerPage(props: { onError: (s: string) => void }) {
   useEffect(() => {
     mounted.current = true;
     void load(false);
-    const iv = setInterval(() => { void load(true); }, 5000);
+    const iv = setInterval(() => { void load(true); }, 15000);
     return () => { mounted.current = false; clearInterval(iv); };
   }, []);
 
@@ -201,7 +203,7 @@ export function ServerPage(props: { onError: (s: string) => void }) {
         </table>
       </Panel>
 
-      <Panel title="审计（最近 50 条）">
+      <Panel title={`审计（最近 ${audit.length} 条）`}>
         <table>
           <thead><tr><th>时间</th><th>事件</th><th>详情</th></tr></thead>
           <tbody>

@@ -77,6 +77,13 @@ beforeEach(() => {
       lines: [{ ts: "2026-12-14T13:33:38.226Z", event: "server_started", version: "2.0.0" }],
     },
   };
+  routes["/api/remote/dashboard"] = {
+    overview: routes["/api/remote/overview"],
+    nodes: (routes["/api/remote/nodes.list"] as { nodes: unknown[] }).nodes,
+    bundles: (routes["/api/remote/bundles.list"] as { bundles: unknown[] }).bundles,
+    goals: (routes["/api/remote/goals.list"] as { goals: unknown[] }).goals,
+    audit: (routes["/api/remote/audit.tail"] as { lines: unknown[] }).lines,
+  };
   vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
     if (failNext) { const f = failNext; failNext = null; return json(f, false); }
     if (url === "/api/config" && init?.method === "PUT") {
@@ -180,6 +187,28 @@ describe("local UI", () => {
     expect(lastPut?.executor?.workspace).toEqual({ allow: ["/old", "/new"], default: "/new" });
     expect(lastPut?.executor?.env).toEqual({ OLD: null, NEW: "1", B: "2" });
     expect(lastPut?.executor?.maxConcurrentGoals).toBe(2);
+  });
+
+  it("blank initiators means * (allow all) and none means [] (deny all)", async () => {
+    setToken("t-1");
+    const cfg = routes["/api/config"] as Record<string, any>;
+    cfg.executor.initiators = [];
+    render(<App />);
+    await waitFor(() => expect(screen.getAllByText("laptop").length).toBeGreaterThan(0));
+    fireEvent.click(screen.getByText("配置"));
+    const initiators = await screen.findByLabelText(/允许的发起方/) as HTMLInputElement;
+    expect(initiators.value).toBe("none");
+    await waitFor(() => expect((screen.getByRole("button", { name: "保存并应用" }) as HTMLButtonElement).disabled).toBe(false));
+    // saving the untouched form keeps [] explicitly
+    fireEvent.click(screen.getByRole("button", { name: "保存并应用" }));
+    await waitFor(() => expect(lastPut?.executor?.initiators).toEqual([]));
+
+    // clearing the box is treated as the safe default "*", not deny-all
+    await waitFor(() => expect((screen.getByRole("button", { name: "保存并应用" }) as HTMLButtonElement).disabled).toBe(false));
+    const box = screen.getByLabelText(/允许的发起方/) as HTMLInputElement;
+    fireEvent.input(box, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并应用" }));
+    await waitFor(() => expect(lastPut?.executor?.initiators).toBe("*"));
   });
 
   it("refuses invalid executor.env JSON with a message instead of saving", async () => {

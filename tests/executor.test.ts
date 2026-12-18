@@ -157,20 +157,58 @@ describe("executor: dedupe, attach, status", () => {
     executor.handleFrame(goal("g-att", "echo attached"));
     await waitFor(() => of("goal_status", "g-att").length === 1, 8000, "finished");
     const originalEvents = of("event", "g-att").length;
-    executor.handleFrame({ cmd: "attach", goalId: "g-att" });
+    executor.handleFrame({ cmd: "attach", goalId: "g-att", initiatorId: "init-1" });
     expect(of("attached", "g-att")[0]).toMatchObject({
       initiatorId: "init-1", status: "success",
     });
     expect(of("event", "g-att").length).toBe(originalEvents * 2);
     expect(of("goal_status", "g-att").length).toBe(2);
-    executor.handleFrame({ cmd: "attach", goalId: "ghost" });
+    executor.handleFrame({ cmd: "attach", goalId: "ghost", initiatorId: "init-1" });
     expect(frames.find((f) => f.type === "error" && f.goalId === "ghost")).toMatchObject({
       message: "unknown goalId",
     });
-    executor.handleFrame({ cmd: "status", goalId: "g-att" });
+    executor.handleFrame({ cmd: "status", goalId: "g-att", initiatorId: "init-1" });
     const snap = frames.find((f) => f.type === "goal_snapshot")!;
     expect(snap).toMatchObject({ goalId: "g-att", status: "success", exit: 0 });
     expect((snap.events as unknown[]).length).toBeGreaterThan(0);
+  });
+
+  it("status/attach/inject/duplicate goal from another initiator are refused without replay", async () => {
+    executor.handleFrame(goal("g-own", "echo own"));
+    await waitFor(() => of("goal_status", "g-own").length === 1, 8000, "finished");
+    frames = [];
+    executor.handleFrame({ cmd: "attach", goalId: "g-own", initiatorId: "intruder" });
+    expect(of("attached", "g-own")).toHaveLength(0);
+    expect(of("event", "g-own")).toHaveLength(0);
+    expect(frames.find((f) => f.type === "error" && f.goalId === "g-own")).toMatchObject({
+      code: ErrorCode.GoalConflict, message: "initiator mismatch on attach",
+    });
+
+    frames = [];
+    executor.handleFrame({ cmd: "status", goalId: "g-own", initiatorId: "intruder" });
+    expect(frames.find((f) => f.type === "goal_snapshot")).toBeUndefined();
+    expect(frames.find((f) => f.type === "error" && f.goalId === "g-own")).toMatchObject({
+      code: ErrorCode.RoleDenied, message: "not your goal",
+    });
+
+    frames = [];
+    executor.handleFrame({
+      cmd: "inject", goalId: "g-own", ack: "x", initiatorId: "intruder",
+      payload: { type: "steer", message: "x" },
+    });
+    expect(of("receipt", "g-own")[0]).toMatchObject({ queued: "dropped", reason: "not your goal" });
+
+    frames = [];
+    executor.handleFrame(goal("g-own", "echo own", { initiatorId: "intruder" }));
+    expect(of("goal_accepted", "g-own")).toHaveLength(0);
+    expect(of("event", "g-own")).toHaveLength(0);
+    expect(of("goal_rejected", "g-own")[0]).toMatchObject({ code: ErrorCode.GoalConflict });
+
+    // the real initiator still gets the replay
+    frames = [];
+    executor.handleFrame({ cmd: "attach", goalId: "g-own", initiatorId: "init-1" });
+    expect(of("attached", "g-own")[0]).toMatchObject({ status: "success", initiatorId: "init-1" });
+    expect(of("event", "g-own").length).toBeGreaterThan(0);
   });
 });
 
@@ -180,7 +218,7 @@ describe("executor: inject (steer / cancel)", () => {
     await waitFor(() => of("event", "g-cancel").some((e) => JSON.stringify(e).includes("running")), 4000, "step running");
     const t0 = Date.now();
     executor.handleFrame({
-      cmd: "inject", goalId: "g-cancel", ack: "ack-1",
+      cmd: "inject", goalId: "g-cancel", ack: "ack-1", initiatorId: "init-1",
       payload: { type: "cancel", reason: "test cancel" },
     });
     const receipt = of("receipt", "g-cancel")[0]!;
@@ -194,9 +232,9 @@ describe("executor: inject (steer / cancel)", () => {
   it("an injection for a finished or unknown goal is dropped with a reason", async () => {
     executor.handleFrame(goal("g-done", "echo quick"));
     await waitFor(() => of("goal_status", "g-done").length === 1, 8000, "finished");
-    executor.handleFrame({ cmd: "inject", goalId: "g-done", ack: "a", payload: { type: "steer", message: "x" } });
+    executor.handleFrame({ cmd: "inject", goalId: "g-done", ack: "a", initiatorId: "init-1", payload: { type: "steer", message: "x" } });
     expect(of("receipt", "g-done")[0]).toMatchObject({ queued: "dropped", reason: "goal already finished" });
-    executor.handleFrame({ cmd: "inject", goalId: "ghost", ack: "b", payload: { type: "cancel" } });
+    executor.handleFrame({ cmd: "inject", goalId: "ghost", ack: "b", initiatorId: "init-1", payload: { type: "cancel" } });
     expect(frames.find((f) => f.type === "receipt" && f.goalId === "ghost")).toMatchObject({
       queued: "dropped", reason: "unknown goalId",
     });
@@ -229,7 +267,7 @@ describe("executor: restart recovery (§15.2)", () => {
     expect(last.data.summary).toContain("EXECUTOR_RESTARTED");
 
     frames = [];
-    fresh.handleFrame({ cmd: "attach", goalId: "g-old" });
+    fresh.handleFrame({ cmd: "attach", goalId: "g-old", initiatorId: "init-1" });
     expect(of("attached", "g-old")[0]).toMatchObject({ status: "failed", initiatorId: "init-1" });
     const evs = of("event", "g-old");
     expect(evs.map((e) => (e.event as { kind: string }).kind)).toEqual(["started", "result"]);
@@ -288,7 +326,7 @@ describe("executor: retention, lazy disk load, live reconfigure", () => {
 
     // attach lazy-loads the evicted record from disk
     frames = [];
-    ex.handleFrame({ cmd: "attach", goalId: "g-1" });
+    ex.handleFrame({ cmd: "attach", goalId: "g-1", initiatorId: "init-1" });
     expect(of("attached", "g-1")[0]).toMatchObject({ status: "success", initiatorId: "init-1" });
     expect(of("event", "g-1").length).toBeGreaterThan(0);
     expect(of("goal_status", "g-1")[0]).toMatchObject({ status: "success", exit: 0 });
@@ -308,7 +346,7 @@ describe("executor: retention, lazy disk load, live reconfigure", () => {
     expect(ex.sweep()).toBe(1);
     expect((ex as unknown as { goals: Map<string, unknown> }).goals.size).toBe(0);
     frames = [];
-    ex.handleFrame({ cmd: "status", goalId: "g-2" });
+    ex.handleFrame({ cmd: "status", goalId: "g-2", initiatorId: "init-1" });
     expect(frames.find((f) => f.type === "goal_snapshot" && f.goalId === "g-2")).toMatchObject({
       status: "success", exit: 0,
     });
@@ -325,7 +363,7 @@ describe("executor: retention, lazy disk load, live reconfigure", () => {
     expect(await fresh.recover()).toEqual({ failed: [], unreadable: [] });
     expect((fresh as unknown as { goals: Map<string, unknown> }).goals.size).toBe(0);
     frames = [];
-    fresh.handleFrame({ cmd: "attach", goalId: "g-fin" });
+    fresh.handleFrame({ cmd: "attach", goalId: "g-fin", initiatorId: "i" });
     expect(of("attached", "g-fin")[0]).toMatchObject({ status: "success", initiatorId: "i" });
   });
 

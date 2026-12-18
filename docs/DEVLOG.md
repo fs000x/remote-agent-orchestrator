@@ -780,3 +780,34 @@
   且 `done` → Server 台账/审计可见；另在未接入的 Windows core 上从接入页粘贴
   bundle，无需重启变为 `web-join [initiate] live`。临时资源已清理。
 - 仍未验证：macOS；GitHub Actions 实跑；Chromium 之外浏览器。
+
+## main follow-up (2026-12-18) — 审计轮询、initiators 语义、executor 归属校验
+
+> 最新代码（`24d5fae`）先 fast-forward 合入 `main`，之后在 `main` 上开发；
+> 逐项记录见 `docs/DESIGN-V2.md` §19.7。
+
+### 修复
+
+- **审计轮询（P2）**：`handleAdmin` 只对变更型 op（`nodes.revoke`、
+  `bundles.create`、`bundles.revoke`）的成功写 `admin` 审计；只读
+  `overview`/`dashboard`/`nodes.list`/`bundles.list`/`goals.list`/`audit.tail`
+  成功不写，失败与 `admin_denied` 仍写。新增只读聚合 op `dashboard`
+  （overview+nodes+bundles+goals+audit）；Web Server 管理页改用一次
+  `/api/remote/dashboard` 且轮询 5s → 15s。`AuditLog.tail` 改为从文件尾部按
+  64 KB 块倒读（最多 8 MB，读够 n+1 个换行即停），不再 `readFileSync` 整个文件。
+- **initiators 空输入（P3）**：配置页留空按 `*`（允许所有），显式 `none` 才是
+  `[]`（拒绝所有）；已有 `[]` 在表单显示 `none`；标签/说明同步。补组件测试。
+- **executor 归属校验（P3）**：server 转发给执行端的 `status`/`attach`/`inject`
+  帧带上调用方 `initiatorId`；executor 对 `status`（错→`error ROLE_DENIED`）、
+  `attach`（错→`error GOAL_CONFLICT`，不 replay）、`inject`（错→`receipt
+  dropped "not your goal"`）、重复 `goal`（错→`goal_rejected GOAL_CONFLICT`，
+  不 replay）校验 `ExecRecord.initiatorId`；server pendingAttach 失败应答沿用
+  执行端 `code`。新增 executor 单测与 server 透传断言。
+
+### 验证
+
+- Windows：**277 用例**（26 文件，web 10、audit 1）全绿；三个进程闸门 PASS。
+  Linux（Ubuntu 20.04，Node 20.20.2）：**277 用例**全绿 + 三闸门 PASS；CSP
+  构建检查通过。
+- 真实 server 冒烟：只读 `rao server status/nodes/audit` 后 `audit.log` 中
+  `admin` 条目为 0；`rao server bundle` 后为 1（`bundles.create`）。

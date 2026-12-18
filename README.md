@@ -9,8 +9,8 @@
 
 - 当前版本：**2.0.0**（`src/version.ts` 为唯一版本来源）
 - 运行时要求：Node.js **≥ 20.19.0**（`engines`；三平台一致）
-- 测试：**273 个用例**（单元 / 编排 / 引擎 / 链路 / 服务端 / 本地 API 与 MCP /
-  安装器 / doctor / Web 组件）+ 三个真实进程闸门
+- 测试：**277 个用例**（单元 / 编排 / 引擎 / 链路 / 服务端 / 本地 API 与 MCP /
+  安装器 / doctor / 审计 / Web 组件）+ 三个真实进程闸门
 - 许可：MIT
 - 仓库不变量（agents & contributors 必读）：[AGENTS.md](AGENTS.md)
 
@@ -169,7 +169,7 @@ JSON 配置，无环境变量凭据（只有 `RAO_STATE_DIR` 可重定向状态�
 npm install                # Node ≥ 20.19.0
 npm run typecheck          # tsc --noEmit + tsc -p web/tsconfig.json
 npm run build              # tsc + 拷贝 runtime .mjs + vite build + CSP 构建检查
-npm test                   # vitest run（273 用例，含 web 组件测试；无外部网络）
+npm test                   # vitest run（277 用例，含 web 组件测试；无外部网络）
 node scripts/core-verify.mjs     # 真实 core 进程闸门（单实例、本地面守卫、MCP、桥、drain、UI 静态托管）
 node scripts/cli-verify.mjs      # CLI 生命周期、token、自动拉起、版本握手
 node scripts/cluster-verify.mjs  # server init/bundle/join/两个 core/run/硬杀恢复/revoke/audit

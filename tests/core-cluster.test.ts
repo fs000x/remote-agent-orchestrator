@@ -266,8 +266,9 @@ describe("two cores, one server", () => {
     expect(nodes.data.nodes.find((n) => n.nodeId === "late-node")).toMatchObject({ online: true });
     const tail = await (await fetch(`http://127.0.0.1:${apiPort}/api/remote/audit.tail`, {
       method: "POST", headers: auth, body: JSON.stringify({ n: 50 }),
-    })).json() as { ok: boolean; data: { lines: Array<{ event: string; nodeId?: string }> } };
-    expect(tail.data.lines.some((l) => l.event === "admin" && l.nodeId === "late-node")).toBe(true);
+    })).json() as { ok: boolean; data: { lines: Array<{ event: string; nodeId?: string; op?: string }> } };
+    // read-only admin ops are not audited (polling must not flood audit.log)
+    expect(tail.data.lines.some((l) => l.event === "admin" && l.nodeId === "late-node")).toBe(false);
     // the UI's one-time bundle issuance response is the only unredacted API
     // output; the logs still never contain the token text
     const mintedUi = await fetch(`http://127.0.0.1:${apiPort}/api/remote/bundles.create`, {
@@ -277,6 +278,11 @@ describe("two cores, one server", () => {
     expect(mintedUi.status, JSON.stringify(mintedUiBody)).toBe(200);
     expect(mintedUiBody.data.bundle.startsWith("rao-join://")).toBe(true);
     expect(parseJoinBundle(mintedUiBody.data.bundle)).toMatchObject({ nid: "api-exec", roles: ["execute"] });
+    const tail2 = await (await fetch(`http://127.0.0.1:${apiPort}/api/remote/audit.tail`, {
+      method: "POST", headers: auth, body: JSON.stringify({ n: 50 }),
+    })).json() as { ok: boolean; data: { lines: Array<{ event: string; nodeId?: string; op?: string }> } };
+    expect(tail2.data.lines.some((l) =>
+      l.event === "admin" && l.nodeId === "late-node" && l.op === "bundles.create")).toBe(true);
     const logs = await (await fetch(`http://127.0.0.1:${apiPort}/api/logs?tail=200`, { headers: auth })).json() as { data: { lines: string[] } };
     expect(logs.data.lines.join("\n")).not.toContain(mintedUiBody.data.bundle.slice("rao-join://".length));
     const bad = await fetch(`http://127.0.0.1:${apiPort}/api/remote/nope.op`, { method: "POST", headers: auth, body: "{}" });
