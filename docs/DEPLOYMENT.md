@@ -158,7 +158,8 @@ server.json           配置（可在 /etc/rao 或同一数据目录）
   重新接入。
 - 升级：`npm install -g rao@2.x`，然后 `rao restart --role server`（先 drain
   旧进程；任务计划/systemd/launchd 下由管理器重启）或服务管理器重启；节点升级
-  `npm install -g rao@2.x && rao restart`。
+  `npm install -g rao@2.x && rao restart`。升级后重新执行 `rao setup` 以刷新
+  注入宿主配置的 MCP 条目与 `SKILL.md`（内容有差异时才会更新）。
 - 时间：bundle TTL 与审计时间戳依赖系统时钟，服务器启用 NTP。
 - 不提供官方 Docker 镜像（DESIGN-V2 D21）。
 

@@ -11,7 +11,7 @@
 > 继续沿用 `DESIGN.md`、`PROTOCOL-NODE.md`；被移除与被替代的部分见 §16、§17。
 >
 > 文中标「待实测」的结论都没有在真机上验证过，对应的验证排在 §19.1 的 V0。
-> 各阶段的实施结果、与本文不一致之处分别由 §19.2–§19.5 记录；冲突时以实施
+> 各阶段的实施结果、与本文不一致之处分别由 §19.2–§19.9 记录；冲突时以实施
 > 记录为准。
 
 ---
@@ -614,7 +614,7 @@ MCP 客户端断开重连后，`remote_status` 与 `remote_collect` 仍能拿到
 
 - **`remote_collect` 的默认等待从 120 秒降到 25 秒。** stdio 没有请求级超时，
   HTTP 宿主通常有。到点未完成的 goal 以 `pending` 列出，由调用方再次调用；
-  skill 同步说明这一点。具体数值由 V0-3 校准。
+  SKILL.md 同步说明这一点（见下方 Skill 分工）。具体数值由 V0-3 校准。
 - **stdio 桥只做转发。** `rao mcp --stdio` 把 stdio 原样接到 `127.0.0.1:9731/mcp`
   （初版写的是 9730，那里没有 `/mcp`），桥内不构造 `Orchestrator`。桥的读泵
   死亡时 `exit(3)`，让宿主看到 EOF。
@@ -634,6 +634,13 @@ MCP 客户端断开重连后，`remote_status` 与 `remote_collect` 仍能拿到
 
 `rao setup` 负责探测：宿主支持 HTTP 就写上面的配置并带上 `timeoutMs`，不支持
 则回退 stdio 桥。
+
+**Skill 与 MCP 的分工**：typed schema 与自动工具发现由 MCP 工具
+（`src/core/tools.ts`）提供；`src/data/skills/cross-device-orchestrator/SKILL.md`
+不重复参数表，只写工作流、plan 质量、幂等/错误处理、DAG/报告、诚实命名与安全
+红线。修改工具契约、幂等/等待/错误语义或节点模型时，必须在同一提交更新
+SKILL.md 与 `tests/agents.test.ts` 的契约测试（AGENTS.md §9）；`rao setup`
+按文件内容差异重新注入 Skill。
 
 ### 9.3 多客户端共享的语义
 
@@ -1773,6 +1780,27 @@ GitHub 上实际运行。
 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **287 个用例**（26 文件）
 全绿，三个进程闸门全部 PASS，CSP 构建检查通过。补丁所述 macOS LaunchDaemon 真机
 部署验证由补丁作者完成；本机无 macOS 设备，未独立复现。
+
+### 19.9 Skill v2 重写与文档守卫（2026-12-20）
+
+- `src/data/skills/cross-device-orchestrator/SKILL.md` 按 v2 重写：9 个 MCP 工具
+  完整清单（补 `remote_dispatch_dag` / `remote_dag_status` / `remote_reports`）、
+  v2 节点/角色术语（去掉 RDA/旧工具数/旧 `agent_claude` 字段）、`execution.executor`
+  准入、标准流程、plan 示例与步骤类型/判据、`operationId` 幂等与错误码处理表、
+  `remote_collect` 的 25 秒/`pending` 语义、DAG/报告 diff、诚实命名与安全红线
+  （workspace 白名单明确不是沙箱）。
+- `src/core/tools.ts` 导出 `MCP_TOOL_NAMES`；`tests/agents.test.ts` 新增契约测试：
+  校验 `tools.ts` 的 `registerTool` 名称集合与 `MCP_TOOL_NAMES` 一致（9 个），
+  SKILL.md 列出全部工具且包含 `operationId`/`OPERATION_ID_CONFLICT`/`pending`/
+  `execution.executor`/`TARGET_NOT_EXECUTOR`/`AGENT_BACKEND_DENIED`/报告路径/
+  DAG/报告工具/「不是沙箱」等关键约束，且不含旧 `RDA`、`6 个 MCP 工具` 文案。
+- AGENTS.md 新增 §9：工具契约、幂等/等待/错误语义、节点模型、报告路径、执行模式
+  或安全规则变化时同一提交必须更新 SKILL.md；SKILL.md 不重复 typed schema。
+- 同步清理文档中的 Skill 指引：DESIGN-V2 §9.2 分工说明、TEST-POLICY 契约必测项、
+  README 开发说明、DEPLOYMENT 升级后 `rao setup` 刷新 Skill、PRODUCT.md 标注
+  v1 历史文档，并给 DESIGN.md / HANDOVER.md 加 v1 历史横幅指向当前 Skill 源文件。
+- 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **288 个用例**
+  （26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。
 
 ---
 

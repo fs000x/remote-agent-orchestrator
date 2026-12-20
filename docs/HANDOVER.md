@@ -1,5 +1,9 @@
 # rao 交接文档（HANDOVER）
 
+> **历史文档（v0.11 / v1）**：当前 v2 架构与操作见 [README.md](../README.md)、
+> [DESIGN-V2.md](DESIGN-V2.md)；MCP 工具/Skill 契约以 `src/core/tools.ts` 与
+> `src/data/skills/cross-device-orchestrator/SKILL.md` 为准（AGENTS.md §9）。
+>
 > 更新: 2026-11-27（v0.11.0 发布态）
 
 ## 1. 当前状态

@@ -12,6 +12,7 @@ import {
   detectAgents, getAgentDef, injectAgent, isInjected, mcpEntry,
   uninstallAgent,
 } from "../src/agents.js";
+import { MCP_TOOL_NAMES } from "../src/core/tools.js";
 
 let dir: string;
 let savedEnv: {
@@ -152,5 +153,35 @@ describe("agents: skill packaging", () => {
     expect(existsSync(skillSourcePath())).toBe(true);
     const raw = await readFile(skillSourcePath(), "utf8");
     expect(raw.toLowerCase()).toContain("cross-device");
+  });
+
+  it("skill stays in sync with the 9 MCP tools and v2 workflow contract", async () => {
+    const { skillSourcePath } = await import("../src/agents.js");
+    const raw = await readFile(skillSourcePath(), "utf8");
+    // tools.ts registration lines and MCP_TOOL_NAMES must agree
+    const toolsSrc = await readFile(new URL("../src/core/tools.ts", import.meta.url), "utf8");
+    const registered = [...toolsSrc.matchAll(/server\.registerTool\(\s*"([a-z0-9_]+)"/g)].map((m) => m[1]);
+    expect(MCP_TOOL_NAMES).toHaveLength(9);
+    expect([...MCP_TOOL_NAMES].sort()).toEqual([...new Set(registered)].sort());
+    // SKILL.md lists every tool and carries the workflow/idempotency/safety facts
+    for (const name of MCP_TOOL_NAMES) {
+      expect(raw, `SKILL.md must mention ${name}`).toContain(`\`${name}\``);
+    }
+    expect(raw).not.toMatch(/\bRDA\b/);
+    expect(raw).not.toContain("6 个 MCP 工具");
+    for (const required of [
+      "operationId",
+      "OPERATION_ID_CONFLICT",
+      "pending",
+      "execution.executor",
+      "TARGET_NOT_EXECUTOR",
+      "AGENT_BACKEND_DENIED",
+      "state/reports/report-*.json",
+      "remote_reports",
+      "remote_dispatch_dag",
+      "不是沙箱",
+    ]) {
+      expect(raw, `SKILL.md is missing ${required}`).toContain(required);
+    }
   });
 });

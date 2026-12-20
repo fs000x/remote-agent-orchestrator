@@ -21,6 +21,19 @@ import {
 } from "./schemas.js";
 import type { CoreService } from "./service.js";
 
+/** single list used by tests to keep SKILL.md in sync with the registered tools */
+export const MCP_TOOL_NAMES = [
+  "devices_list",
+  "remote_dispatch",
+  "remote_status",
+  "remote_steer",
+  "remote_cancel",
+  "remote_collect",
+  "remote_dispatch_dag",
+  "remote_dag_status",
+  "remote_reports",
+] as const;
+
 type ToolResult = { content: Array<{ type: "text"; text: string }> };
 
 function jsonOk(payload: unknown): ToolResult {

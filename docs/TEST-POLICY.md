@@ -7,7 +7,7 @@ v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
 
 | 层 | 位置 | 网络 | 覆盖 |
 |---|---|---|---|
-| L1 单元 | `tests/protocol` / `tests/ledger` / `tests/policy` / `tests/core-foundation` / `tests/migrate` / `tests/doctor` / `tests/installers` / `tests/server-cli-config` | 无 | schema、账本、执行策略与路径规范化、配置/凭据/日志、迁移、doctor 平台检查分支、三平台安装器产物（不注册系统服务）、server CLI 配置路径 |
+| L1 单元 | `tests/protocol` / `tests/ledger` / `tests/policy` / `tests/core-foundation` / `tests/migrate` / `tests/doctor` / `tests/installers` / `tests/server-cli-config` / `tests/agents` | 无 | schema、账本、执行策略与路径规范化、配置/凭据/日志、迁移、doctor 平台检查分支、三平台安装器产物（不注册系统服务）、server CLI 配置路径、Agent 注入与 Skill/MCP 工具契约同步 |
 | L2 编排 | `tests/orchestrator` / `tests/core-recovery` | Fake 传输 | 生命周期、粘性终态、预算、槽位、DAG、报告、派发即落盘、恢复、清理、drain |
 | L3 引擎与执行端 | `tests/runtime_rda` / `tests/executor` / `tests/shell-invocation` | 无 | rda.mjs 引擎、进程树回收、core 内 executor（策略拒绝、去重、attach、注入、EXECUTOR_RESTARTED）、shell 调用 |
 | L4 传输与链路 | `tests/server-v2` / `tests/core-cluster` / `tests/crypto-noise` / `tests/relay` | 仅 127.0.0.1 | rao-link/2 注册/确认/替换/撤销/bundle 拒绝路径、管理帧与 local-admin、路由与台账重建、双 core 端到端、盲转发 |
@@ -81,6 +81,12 @@ v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
     `dashboard` 聚合返回 overview/nodes/bundles/goals/audit；`AuditLog.tail`
     从尾部跨块读取（含无尾换行文件）；executor 的 `status`/`attach`/`inject`/
     重复 goal 必须匹配 `initiatorId`；配置页空 initiators 按 `*`、`none` 按 `[]`。
+23. Skill 与 MCP 契约同步：`tests/agents.test.ts` 校验 `src/core/tools.ts` 的
+    `registerTool` 名称集合与 `MCP_TOOL_NAMES` 一致，SKILL.md 列出全部 9 个工具并
+    包含 `operationId`/`OPERATION_ID_CONFLICT`/`pending`/`execution.executor`/
+    `TARGET_NOT_EXECUTOR`/`AGENT_BACKEND_DENIED`/报告路径/`remote_reports`/
+    `remote_dispatch_dag`/「不是沙箱」等关键约束，且不含旧 `RDA` / `6 个 MCP 工具`
+    文案；修改工具或语义必须同步 SKILL.md（AGENTS.md §9）。
 
 ## 环境卫生（Windows 教训）
 
@@ -108,10 +114,10 @@ v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
 
 ## 当前基线
 
-- 单元/集成：**287 个用例**（`npx vitest run` 全绿；26 文件，含 web 组件 10、
-  installers 24、doctor 10、audit 1、server-cli-config 1），Windows 与 Linux
-  （Ubuntu 20.04，Node 20.20.2）都跑过全量；macOS 由 CI 矩阵覆盖（尚未在 GitHub
-  上运行过）。
+- 单元/集成：**288 个用例**（`npx vitest run` 全绿；26 文件，含 web 组件 10、
+  installers 24、doctor 10、audit 1、agents 3、server-cli-config 1），Windows 与
+  Linux（Ubuntu 20.04，Node 20.20.2）都跑过全量；macOS 由 CI 矩阵覆盖（尚未在
+  GitHub 上运行过）。
 - 进程闸门（不需要真机）：`core-verify.mjs`（32 项）、`cli-verify.mjs`（20 项）、
   `cluster-verify.mjs`（17 项）在 Windows 与 Linux 上通过。
 - 真机记录：v1.1.9 的 L6（SSH）在 Linux 设备 `diablo-100` 上通过；v2.0.0 在

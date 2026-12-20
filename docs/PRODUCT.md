@@ -1,5 +1,10 @@
 # rao — 产品方案（跨 Agent 远程编排工具）
 
+> **历史文档（v1）**：本文描述 Python / pipx / RDA / 6 工具时代的 v1 方案，已被
+> v2.0.0 取代。当前架构、9 个 MCP 工具与 v2 Skill 契约见
+> [README.md](../README.md)、[DESIGN-V2.md](DESIGN-V2.md) 与
+> `src/data/skills/cross-device-orchestrator/SKILL.md`。
+
 - 版本: v1.1（对应实现 v0.5–v0.11）
 - 日期: 2026-11-21
 - 前置文档: DESIGN.md（技术架构）

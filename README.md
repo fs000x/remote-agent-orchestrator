@@ -9,8 +9,8 @@
 
 - 当前版本：**2.0.0**（`src/version.ts` 为唯一版本来源）
 - 运行时要求：Node.js **≥ 20.19.0**（`engines`；三平台一致）
-- 测试：**287 个用例**（单元 / 编排 / 引擎 / 链路 / 服务端 / 本地 API 与 MCP /
-  安装器 / doctor / 审计 / Web 组件）+ 三个真实进程闸门
+- 测试：**288 个用例**（单元 / 编排 / 引擎 / 链路 / 服务端 / 本地 API 与 MCP /
+  安装器 / doctor / 审计 / Agent 注入与 Skill 契约 / Web 组件）+ 三个真实进程闸门
 - 许可：MIT
 - 仓库不变量（agents & contributors 必读）：[AGENTS.md](AGENTS.md)
 
@@ -169,7 +169,7 @@ JSON 配置，无环境变量凭据（只有 `RAO_STATE_DIR` 可重定向状态�
 npm install                # Node ≥ 20.19.0
 npm run typecheck          # tsc --noEmit + tsc -p web/tsconfig.json
 npm run build              # tsc + 拷贝 runtime .mjs + vite build + CSP 构建检查
-npm test                   # vitest run（287 用例，含 web 组件测试；无外部网络）
+npm test                   # vitest run（288 用例，含 web 组件测试；无外部网络）
 node scripts/core-verify.mjs     # 真实 core 进程闸门（单实例、本地面守卫、MCP、桥、drain、UI 静态托管）
 node scripts/cli-verify.mjs      # CLI 生命周期、token、自动拉起、版本握手
 node scripts/cluster-verify.mjs  # server init/bundle/join/两个 core/run/硬杀恢复/revoke/audit
@@ -179,6 +179,11 @@ node scripts/cluster-verify.mjs  # server init/bundle/join/两个 core/run/硬�
 设备，不写真实 `~/.rao`，不触发 core 自动拉起。CI 在 Ubuntu / Windows / macOS 三个
 平台上跑 Node 20.19.0 的 typecheck、build、测试与三个闸门
 （`.github/workflows/ci.yml`）。
+
+Skill 源文件是 `src/data/skills/cross-device-orchestrator/SKILL.md`（`rao setup`
+注入到 ZCode / Claude Code）。修改 MCP 工具名/签名、幂等或等待语义、错误码、节点
+模型、执行模式或安全规则时，必须在同一提交更新该 Skill；`tests/agents.test.ts`
+会校验 Skill 与 9 个 MCP 工具清单一致（AGENTS.md §9）。
 
 ## 文档
 

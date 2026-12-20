@@ -136,3 +136,21 @@
   并断言没有残留进程；自动拉起的 core 会在用例结束后继续运行，占着 9730/9731。
 - Windows 上 `rm(recursive)` 与 `rename` 可能 ENOTEMPTY/EPERM（异步落盘竞态、
   杀毒/索引器持有目标）——统一带 `maxRetries`/`retryDelay` 或同步重试。
+
+## 9. Skill 与 MCP 工具契约同步
+
+- 能力与 typed schema 的**唯一来源**是 `src/core/tools.ts` 的 9 个 MCP 工具（MCP
+  自动工具发现把 schema 交给宿主）；`src/data/skills/cross-device-orchestrator/SKILL.md`
+  是随 `rao setup` 注入的工作流 / 计划质量 / 幂等与错误处理 / 安全手册。两者都随
+  产品发布，不是可选的附属文件。
+- 修改以下任一项时，**同一提交必须同步更新 SKILL.md**，并让
+  `tests/agents.test.ts` 的技能契约测试通过：
+  - MCP 工具名、数量、输入/输出字段或调用约束；
+  - `operationId` 幂等、`remote_collect` 超时 / `pending`、错误码与 `retryable` 语义；
+  - 节点/设备模型（`devices_list` 字段、`execution.executor`/`initiate` 角色）、
+    命名（禁止旧称 RDA/controller/coordinator）；
+  - 报告路径、DAG 策略、builtin/claude 执行模式或安全红线。
+- SKILL.md 不重复 typed schema 与参数表；只写工作流、plan 示例与质量规则、幂等/
+  重试、DAG/报告、诚实命名与安全边界。workspace 白名单不得称为沙箱或隔离。
+  新增/改名工具时同时更新 `MCP_TOOL_NAMES`、`src/core/tools.ts` 注册、SKILL.md
+  与测试；`rao setup` 会按文件内容差异重新注入 Skill。

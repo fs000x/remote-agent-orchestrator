@@ -842,3 +842,21 @@
 - Windows：**287 用例**（26 文件）全绿；三闸门 PASS。Linux（Ubuntu 20.04，
   Node 20.20.2）：**287 用例**全绿 + 三闸门 PASS；CSP 构建检查通过。
 - 补丁作者提供的 macOS LaunchDaemon 真机验证未在本机独立复现（无 macOS 设备）。
+
+## main follow-up (2026-12-20) — Skill v2 重写与契约守卫
+
+> 记录见 `docs/DESIGN-V2.md` §19.9；规则见 `AGENTS.md` §9。
+
+- `src/data/skills/cross-device-orchestrator/SKILL.md` 重写为 v2：9 个 MCP 工具
+  （补 DAG/报告）、v2 节点/角色术语、`execution.executor` 准入、标准流程、
+  plan 示例与步骤类型/判据、`operationId`/错误码处理、`remote_collect` 25 秒/
+  `pending`、DAG/报告 diff、诚实命名与安全红线；去掉 RDA/6 工具/旧报告路径。
+- `src/core/tools.ts` 导出 `MCP_TOOL_NAMES`；`tests/agents.test.ts` 新增技能契约
+  测试：注册工具名与清单一致、SKILL.md 覆盖全部工具与关键语义、不含旧文案。
+- `AGENTS.md` 新增 §9：工具契约、幂等/等待/错误语义、节点模型、报告路径、执行
+  模式、安全规则变更时同一提交必须更新 SKILL.md，且 Skill 不重复 typed schema。
+- 文档审计：DESIGN-V2 §9.2 分工说明与 §19.9、TEST-POLICY 必测项、README 开发
+  说明、DEPLOYMENT 升级后重跑 `rao setup`、PRODUCT/DESIGN/HANDOVER 标注 v1 历史
+  文档并指向当前 Skill 源文件。
+- 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **288 个用例**
+  （26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。

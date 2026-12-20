@@ -1,5 +1,10 @@
 # Remote Agent Orchestrator (RAO) 设计文档
 
+> **历史文档（v1）**：本文描述 v1 / SSH / 6 个 MCP 工具时代的协议与架构，已被
+> v2.0.0 取代。当前架构见 [DESIGN-V2.md](DESIGN-V2.md)，当前 9 个 MCP 工具契约见
+> `src/core/tools.ts`，宿主工作流手册见
+> `src/data/skills/cross-device-orchestrator/SKILL.md`（AGENTS.md §9 要求同步维护）。
+>
 > **v1.0.0：本仓库已完成 Node.js/TypeScript 重写**（架构语义与本文一致；
 > 实现映射：src/rao/* → src/*.ts + src/mcp/ + src/transports/ + src/master.ts；
 > 远端运行时从 Python stdlib 三件套改为 `rda.mjs`/`protocol.mjs`/
