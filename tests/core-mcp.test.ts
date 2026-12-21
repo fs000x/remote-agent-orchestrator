@@ -331,6 +331,21 @@ describe("MCP over HTTP: guards and sessions", () => {
     }
   });
 
+  it("a session-less non-initialize POST gets 400 without spawning a transport or a warning", async () => {
+    // the host pipelined notifications/initialized or tools/list before the
+    // initialize response's Mcp-Session-Id came back. Before the fix this
+    // opened a fresh uninitialized transport per line → "mcp session error:
+    // Bad Request: Server not initialized" in the core log.
+    const list = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    expect((await rawPost({}, list)).status).toBe(400);
+    const note = JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" });
+    expect((await rawPost({}, note)).status).toBe(400);
+    await sleep(50);
+    expect(mcp.sessionCount).toBe(0);
+    expect(service.log.tailLines(200).some((l) => l.includes("Server not initialized"))).toBe(false);
+    expect(service.log.tailLines(200).some((l) => l.includes("mcp session opened"))).toBe(false);
+  });
+
   it("a huge request body is refused without breaking the listener", async () => {
     const huge = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { pad: "x".repeat(1024 * 1024 + 16) } });
     const r = await rawPost({}, huge);
@@ -405,6 +420,22 @@ describe("stdio bridge (rao mcp)", () => {
     expect(await b.done).toBe(0);
     // the session was closed on the way out
     await waitFor(() => mcp.sessionCount === 0, 2000, "session closed");
+  });
+
+  it("pipelined initialize + initialized + tools/list: later lines wait for the session id", async () => {
+    const b = mkBridge();
+    // exactly how a host that does not wait for the initialize answer writes
+    b.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "pipe-host", version: "1" } } });
+    b.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    b.send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    await waitFor(() => b.lines.some((m) => m.id === 1) && b.lines.some((m) => m.id === 2), 5000, "both answers");
+    const list = b.lines.find((m) => m.id === 2);
+    expect(list.error).toBeUndefined();
+    expect(list.result.tools).toHaveLength(9);
+    expect(b.lines.filter((m) => m.error)).toHaveLength(0);
+    expect(service.log.tailLines(200).some((l) => l.includes("Server not initialized"))).toBe(false);
+    b.input.end();
+    expect(await b.done).toBe(0);
   });
 
   it("bad input: a malformed line is a parse error, an unreachable core is a retryable error", async () => {

@@ -11,7 +11,7 @@
 > 继续沿用 `DESIGN.md`、`PROTOCOL-NODE.md`；被移除与被替代的部分见 §16、§17。
 >
 > 文中标「待实测」的结论都没有在真机上验证过，对应的验证排在 §19.1 的 V0。
-> 各阶段的实施结果、与本文不一致之处分别由 §19.2–§19.9 记录；冲突时以实施
+> 各阶段的实施结果、与本文不一致之处分别由 §19.2–§19.10 记录；冲突时以实施
 > 记录为准。
 
 ---
@@ -1801,6 +1801,35 @@ GitHub 上实际运行。
   v1 历史文档，并给 DESIGN.md / HANDOVER.md 加 v1 历史横幅指向当前 Skill 源文件。
 - 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **288 个用例**
   （26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。
+
+### 19.10 MCP 流水线初始化补丁（2026-12-21）
+
+审查并合入补丁 `0004-mcp-pipelined-init.patch`（基线 `c5a16bb`）。确认问题：
+stdio 桥 `forward()` 无顺序约束，宿主流水线写入 `initialize` +
+`notifications/initialized` + `tools/list` 时后两条在 `Mcp-Session-Id` 未返回前
+到达 core；core 对无 session 的 POST 无条件 `openSession()`，新 transport 在
+SDK 里报 `Bad Request: Server not initialized` 并写 `mcp session error` 告警
+（功能多数由宿主重试掩盖，属于日志噪音与协议错误）。
+
+修复：
+
+- `src/mcp/bridge.ts`：新增 `startChain`，在获得 session id 之前串行转发；
+  `forward()` 包一层 gate，**等该行响应完全处理/写出后（或任何错误路径）才
+  放行下一行**（比补丁的“收到响应头即放行”更严格：保证 initialize 响应与协商的
+  协议版本先写出）；拿到 session 后恢复并发。
+- `src/core/mcp.ts`：无 `mcp-session-id` 的 POST 先按 `LIMITS.httpBodyMax`
+  读取/解析 JSON（413/400 沿用错误映射），仅当消息（或 batch 中某条）method 为
+  `initialize` 才 `openSession()` 并把已解析 body 传给
+  `transport.handleRequest(req, res, body)`；其他无 session POST 直接 400
+  `Mcp-Session-Id header is required (initialize first)`，不新建 transport、
+  不产生 `Server not initialized` 告警。
+- `tests/core-mcp.test.ts` 新增 2 例：无 session 的 `tools/list` /
+  `notifications/initialized` 返回 400 且无 session/告警；流水线写入三条消息后
+  `initialize` 与 `tools/list` 都成功、返回 9 工具、无 `Server not initialized`。
+- 未改 MCP 工具清单/语义，Skill 无需变更（AGENTS.md §9 判断通过）。
+
+验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **290 个用例**
+（26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。
 
 ---
 

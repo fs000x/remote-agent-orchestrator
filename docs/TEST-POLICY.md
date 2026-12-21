@@ -58,7 +58,10 @@ v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
 15. 本地面：无 token / 错 token（MCP token 调本地 API）/ 非回环 Host / 非法 Origin
     均被拒；SSE 序号与 `afterSeq` 续传；`CORE_DRAINING` 拒绝新单。
 16. MCP：两个客户端并发，一方断开后另一方仍能取结果；`remote_collect` 在 25 秒
-    内返回 `pending`；stdio 桥读泵死亡 `exit(3)`；版本偏斜读告警、写拒绝。
+    内返回 `pending`；stdio 桥读泵死亡 `exit(3)`；流水线写入 `initialize` +
+    `notifications/initialized` + `tools/list` 按序全部成功且无 `Server not
+    initialized` 告警；无 session 的非 `initialize` POST 返回 400 且不创建
+    transport/不记 session opened；版本偏斜读告警、写拒绝。
 17. 链路存活与进程回收：注册即 ping、无 pong 重拨、安静链路不断；超时 / cancel /
     abort 回收整棵进程树；发送计数到上限前主动重连。
 18. 迁移：v1.1.x 状态目录 → v2 结构（node-key、registry-noise、nodes-noise、
@@ -114,7 +117,7 @@ v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
 
 ## 当前基线
 
-- 单元/集成：**288 个用例**（`npx vitest run` 全绿；26 文件，含 web 组件 10、
+- 单元/集成：**290 个用例**（`npx vitest run` 全绿；26 文件，含 web 组件 10、
   installers 24、doctor 10、audit 1、agents 3、server-cli-config 1），Windows 与
   Linux（Ubuntu 20.04，Node 20.20.2）都跑过全量；macOS 由 CI 矩阵覆盖（尚未在
   GitHub 上运行过）。

@@ -860,3 +860,26 @@
   文档并指向当前 Skill 源文件。
 - 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **288 个用例**
   （26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。
+
+## main follow-up (2026-12-21, patch 0004) — MCP 流水线初始化
+
+> 审查并合入补丁 `0004-mcp-pipelined-init.patch`；记录见 `docs/DESIGN-V2.md`
+> §19.10。
+
+- 确认：`src/mcp/bridge.ts` 并发转发每一行，宿主流水线写 `initialize` +
+  `notifications/initialized` + `tools/list` 时后两条不带 `mcp-session-id` 到达
+  core；core 对无 session 的任意 POST 都 `openSession()`，SDK 报
+  `Bad Request: Server not initialized` 并写 `mcp session error` 告警。
+- `bridge.ts`：增加 `startChain`，session 建立前串行转发；gate 在该行响应完全
+  写出（或错误退出）后释放（比补丁的收到响应头即释放更严格，确保 initialize
+  响应与协商协议版本先写出）；session 建立后恢复并发。
+- `core/mcp.ts`：无 session POST 先按 `httpBodyMax` 解析 body，仅 `initialize`
+  （或 batch 含 initialize）才建 session，并把已解析 body 传给
+  `transport.handleRequest(req, res, body)`；其他返回 400
+  `Mcp-Session-Id header is required (initialize first)`，不建 transport、不产生
+  告警；body 过大/非法保持 413/400 错误码。
+- 测试：`tests/core-mcp.test.ts` 新增 2 例（无 session 非 initialize 400 且无
+  session/告警；流水线三条消息按序成功返回 9 工具、无 `Server not initialized`）。
+- 未改 MCP 工具契约/语义，Skill 无需更新（AGENTS.md §9）。
+- 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **290 个用例**
+  （26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。

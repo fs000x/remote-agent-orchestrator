@@ -24,7 +24,9 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { LIMITS } from "../protocol.js";
 import { RAO_VERSION } from "../version.js";
 import { tokenEquals } from "./credentials.js";
-import { bearer, checkHost, checkOrigin, sendJson, uiOrigins } from "./httpguard.js";
+import {
+  bearer, checkHost, checkOrigin, errorOf, readJsonBody, sendJson, statusFor, uiOrigins,
+} from "./httpguard.js";
 import type { GoalOrigin } from "../orchestrator.js";
 import { registerTools } from "./tools.js";
 import type { CoreService } from "./service.js";
@@ -143,12 +145,31 @@ export class McpHttp {
 
     const id = req.headers["mcp-session-id"];
     if (id === undefined) {
-      // only an initialize POST opens a session; the SDK says so for the rest
+      // only an initialize POST opens a session; every other session-less
+      // POST is a protocol error and must NOT create a transport (a fresh
+      // transport answers "Bad Request: Server not initialized" and leaks
+      // a log warning — seen when a host pipelines notifications/tools after
+      // initialize before the Mcp-Session-Id header came back)
       if ((req.method ?? "").toUpperCase() !== "POST") {
         return rpcError(res, 400, -32000, "Bad Request: Mcp-Session-Id header is required");
       }
+      let body: unknown;
+      try {
+        body = await readJsonBody(req, LIMITS.httpBodyMax);
+      } catch (err) {
+        const e = errorOf(err);
+        return rpcError(res, statusFor(e.code), -32000, e.message, { code: e.code });
+      }
+      const messages = Array.isArray(body) ? body : [body];
+      const isInitialize = messages.some((m) =>
+        m !== null && typeof m === "object" &&
+        (m as { method?: unknown }).method === "initialize");
+      if (!isInitialize) {
+        return rpcError(res, 400, -32000,
+          "Bad Request: Mcp-Session-Id header is required (initialize first)");
+      }
       const session = await this.openSession();
-      await session.transport.handleRequest(req, res);
+      await session.transport.handleRequest(req, res, body);
       // not an initialize after all: nothing was registered, release it
       if (!session.id) await session.server.close().catch(() => {});
       return;

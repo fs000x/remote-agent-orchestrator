@@ -54,6 +54,13 @@ export class Bridge {
   private readonly url: string;
   private readonly log: (line: string) => void;
   private readonly fetchImpl: typeof fetch;
+  /** serializes request starts until the session id is known: a host may
+   *  write initialize, notifications/initialized and tools/list back-to-back,
+   *  and the later lines must not reach the core before the initialize
+   *  response's Mcp-Session-Id is captured (they would arrive session-less
+   *  and each open a fresh, uninitialized transport → "Server not
+   *  initialized"). Once the session exists, requests run concurrently. */
+  private startChain: Promise<void> = Promise.resolve();
 
   constructor(private readonly opts: BridgeOptions) {
     this.url = `http://127.0.0.1:${opts.port}/mcp`;
@@ -78,7 +85,17 @@ export class Bridge {
         crlfDelay: Infinity, // \r\n is one line ending, never two lines
         terminal: false,
       });
-      rl.on("line", (line) => { void this.forward(line); });
+      rl.on("line", (line) => {
+        if (this.sessionId) {
+          // the session is known: no ordering constraint any more
+          void this.forward(line);
+          return;
+        }
+        const prev = this.startChain;
+        let open!: () => void;
+        this.startChain = new Promise<void>((r) => { open = r; });
+        void prev.then(() => this.forward(line, open));
+      });
       // "close": the host closed stdin — a normal end
       rl.on("close", () => finish(0));
       // "error" / input "error": the read pump died — never answer, exit 3
@@ -117,8 +134,26 @@ export class Bridge {
     };
   }
 
-  /** one line from the host → the core; answers go to write() */
-  async forward(rawLine: string): Promise<void> {
+  /** one line from the host → the core; answers go to write().
+   *  `release` (when given) opens the ordering gate: called once this line
+   *  is fully handled (or on any error path), so the initialize response
+   *  and its negotiated protocol version are written before the next
+   *  pipelined line is sent. */
+  async forward(rawLine: string, release?: () => void): Promise<void> {
+    let released = false;
+    const open = (): void => {
+      if (released) return;
+      released = true;
+      release?.();
+    };
+    try {
+      await this.forwardInner(rawLine);
+    } finally {
+      open(); // safety net: every exit path must release the next line
+    }
+  }
+
+  private async forwardInner(rawLine: string): Promise<void> {
     const line = rawLine.trim();
     if (!line) return;
     if (Buffer.byteLength(line) > LINE_MAX) {
