@@ -20,6 +20,7 @@ import type { Readable, Writable } from "node:stream";
 import { ErrorCode } from "../protocol.js";
 import { MUTATING_OPERATIONS } from "../ledger.js";
 import { handshake, type Handshake } from "../core/client.js";
+import { RAO_VERSION } from "../version.js";
 
 export interface BridgeOptions {
   /** MCP port of the core */
@@ -61,6 +62,9 @@ export class Bridge {
    *  and each open a fresh, uninitialized transport → "Server not
    *  initialized"). Once the session exists, requests run concurrently. */
   private startChain: Promise<void> = Promise.resolve();
+  /** single-flight re-initialize after the core forgot our session (restart
+   *  or idle sweep): the host keeps its stdio connection and never notices */
+  private reinitPromise: Promise<boolean> | null = null;
 
   constructor(private readonly opts: BridgeOptions) {
     this.url = `http://127.0.0.1:${opts.port}/mcp`;
@@ -168,6 +172,7 @@ export class Bridge {
       return;
     }
     const ids = requestIds(msg);
+    const isInit = isInitializeRequest(msg);
     if (!this.opts.handshake.ok) {
       // §15.4: reads pass with a warning, writes are refused
       if (isMutatingCall(msg)) {
@@ -184,7 +189,33 @@ export class Bridge {
       }
     }
     try {
-      const res = await this.fetchImpl(this.url, { method: "POST", headers: this.headers(), body: line });
+      if (isInit && this.sessionId) {
+        // the host is (re)initializing: drop the old core session so it does
+        // not linger until the idle sweep, and do not let the old session id
+        // ride along (the core would 404 on it)
+        await this.endSession();
+        this.protocol = null;
+      }
+      const usedSid = this.sessionId;
+      let res = await this.fetchImpl(this.url, { method: "POST", headers: this.headers(), body: line });
+      if (res.status === 404 && usedSid !== null) {
+        // the core restarted (or the session was reaped): our session id is
+        // gone. Transparently re-initialize and retry this request once, so
+        // the host's stdio session keeps working across core restarts.
+        try { await res.text(); } catch { /* nothing to read */ }
+        if (this.sessionId === usedSid) {
+          const ok = await this.reinitialize();
+          if (!ok) {
+            this.write(errorFor(ids, {
+              code: -32000,
+              message: "rao core session expired and re-initialize failed; is the core running?",
+              data: { code: ErrorCode.TransportLost, retryable: true },
+            }));
+            return;
+          }
+        }
+        res = await this.fetchImpl(this.url, { method: "POST", headers: this.headers(), body: line });
+      }
       const sid = res.headers.get("mcp-session-id");
       if (sid) this.sessionId = sid;
       this.unreachableWarned = false;
@@ -223,6 +254,54 @@ export class Bridge {
         data: { retryable: true },
       }));
     }
+  }
+
+  /** Re-open a core session without the host asking (its stdio session
+   *  outlives a core restart). Single-flight: concurrent callers share one
+   *  attempt. Resolves true when a new session id was obtained. */
+  private reinitialize(): Promise<boolean> {
+    if (this.reinitPromise) return this.reinitPromise;
+    this.reinitPromise = (async () => {
+      try {
+        const proto = this.protocol ?? "2025-03-26";
+        const line = JSON.stringify({
+          jsonrpc: "2.0", id: `rao-reinit-${Date.now()}`,
+          method: "initialize",
+          params: {
+            protocolVersion: proto,
+            capabilities: {},
+            clientInfo: { name: "rao-mcp-bridge", version: RAO_VERSION },
+          },
+        });
+        const headers = this.headers();
+        delete headers["mcp-session-id"];
+        delete headers["mcp-protocol-version"];
+        const res = await this.fetchImpl(this.url, { method: "POST", headers, body: line });
+        const sid = res.headers.get("mcp-session-id");
+        let body: { result?: { protocolVersion?: unknown } } | null = null;
+        try { body = JSON.parse(await res.text()) as { result?: { protocolVersion?: unknown } }; } catch { /* no body */ }
+        if (!res.ok || !sid) return false;
+        this.sessionId = sid;
+        const negotiated = body?.result?.protocolVersion;
+        if (typeof negotiated === "string") this.protocol = negotiated;
+        // complete the MCP handshake for the internal session as well
+        try {
+          const note = await this.fetchImpl(this.url, {
+            method: "POST",
+            headers: this.headers(),
+            body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+          });
+          await note.text().catch(() => {});
+        } catch { /* best effort; the retried request will show any error */ }
+        this.log("[rao-mcp] core session expired; re-initialized");
+        return true;
+      } catch {
+        return false;
+      } finally {
+        this.reinitPromise = null;
+      }
+    })();
+    return this.reinitPromise;
   }
 
   /** an SSE response: every event's data is one message */
@@ -285,6 +364,11 @@ function isMutatingCall(msg: JsonRpc | JsonRpc[]): boolean {
   const list = Array.isArray(msg) ? msg : [msg];
   return list.some((m) => m.method === "tools/call" &&
     MUTATING_OPERATIONS.has(String((m.params as { name?: string } | undefined)?.name)));
+}
+
+function isInitializeRequest(msg: JsonRpc | JsonRpc[]): boolean {
+  const list = Array.isArray(msg) ? msg : [msg];
+  return list.some((m) => m.method === "initialize");
 }
 
 /** errors of the SDK transports carry `id: null`; the host needs its own ids */

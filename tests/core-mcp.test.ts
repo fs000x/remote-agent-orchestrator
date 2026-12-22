@@ -438,6 +438,53 @@ describe("stdio bridge (rao mcp)", () => {
     expect(await b.done).toBe(0);
   });
 
+  it("bridge re-initializes transparently after the core forgets the session (core restart)", async () => {
+    // a host session that started before the core restarted: its bridge still
+    // holds the old Mcp-Session-Id, the core answers 404 Session not found.
+    // The bridge must open a fresh core session itself and retry the call —
+    // the host never sees the error and never has to restart.
+    const b = mkBridge();
+    b.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "host-across-restart", version: "1" } } });
+    await waitFor(() => b.lines.some((m) => m.id === 1), 5000, "initialized");
+    b.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    b.send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    await waitFor(() => b.lines.some((m) => m.id === 2), 5000, "first tools/list");
+
+    // forget every core session, as a core restart does
+    for (const id of [...(mcp as unknown as { sessions: Map<string, unknown> }).sessions.keys()]) {
+      (mcp as unknown as { sessions: Map<string, unknown> }).sessions.delete(id);
+    }
+    expect(mcp.sessionCount).toBe(0);
+
+    b.send({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} });
+    await waitFor(() => b.lines.some((m) => m.id === 3), 5000, "tools/list after core restart");
+    const after = b.lines.find((m) => m.id === 3);
+    expect(after.error).toBeUndefined();
+    expect(after.result.tools).toHaveLength(9);
+    expect(mcp.sessionCount).toBe(1); // a fresh core session was opened
+    expect(b.warnings.some((w) => w.includes("core session expired; re-initialized"))).toBe(true);
+    b.input.end();
+    expect(await b.done).toBe(0);
+  });
+
+  it("a host re-initialize on the same stdio session starts a fresh core session", async () => {
+    const b = mkBridge();
+    b.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "host", version: "1" } } });
+    await waitFor(() => b.lines.some((m) => m.id === 1), 5000, "initialized");
+    b.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    b.send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    await waitFor(() => b.lines.some((m) => m.id === 2), 5000, "tools/list");
+    b.send({ jsonrpc: "2.0", id: 3, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "host", version: "1" } } });
+    await waitFor(() => b.lines.some((m) => m.id === 3), 5000, "re-initialize");
+    expect(b.lines.find((m) => m.id === 3).result).toBeTruthy();
+    b.send({ jsonrpc: "2.0", id: 4, method: "tools/list", params: {} });
+    await waitFor(() => b.lines.some((m) => m.id === 4), 5000, "tools/list after host re-init");
+    expect(b.lines.find((m) => m.id === 4).error).toBeUndefined();
+    expect(mcp.sessionCount).toBe(1);
+    b.input.end();
+    expect(await b.done).toBe(0);
+  });
+
   it("bad input: a malformed line is a parse error, an unreachable core is a retryable error", async () => {
     const b = mkBridge();
     b.input.write("{ not json\n");

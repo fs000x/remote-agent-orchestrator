@@ -47,10 +47,18 @@ afterEach(async () => {
 describe("agents: MCP entry", () => {
   it("points at the compiled CLI with the mcp subcommand", () => {
     const entry = mcpEntry();
+    expect(entry.type).toBe("stdio");
     expect(entry.command).toBe(process.execPath);
     expect((entry.args as string[])[1]).toBe("mcp");
     expect((entry.args as string[])[0]).toMatch(/dist[\\\/]cli\.js$/);
-    expect(entry._note).toBe("installed by rao");
+  });
+
+  it("carries only keys the host schemas accept (strict MCP schemas skip the whole server on unknown keys)", () => {
+    // ZCode validates mcp.servers.* strictly: `_note` / `_raoVersion` made the
+    // entry invalid and skipped ("Unrecognized keys: _note, _raoVersion")
+    expect(Object.keys(mcpEntry()).sort()).toEqual(["args", "command", "type"]);
+    const zcodeSchema = new Set(["type", "command", "args", "cwd", "env", "alwaysLoad", "isolation", "protocolVersion", "enabled", "timeoutMs"]);
+    for (const k of Object.keys(mcpEntry())) expect(zcodeSchema.has(k)).toBe(true);
   });
 });
 

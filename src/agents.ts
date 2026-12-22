@@ -12,10 +12,8 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, wr
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RAO_VERSION } from "./version.js";
 
 export const MCP_SERVER_NAME = "remote-agent-orchestrator";
-export const ENTRY_NOTE = "installed by rao";
 export const SUPPORTED_AGENTS = ["zcode", "claude"] as const;
 export type SupportedAgent = (typeof SUPPORTED_AGENTS)[number];
 
@@ -112,12 +110,19 @@ function cliEntryPath(): string {
   return join(packageRoot(), "dist", "cli.js");
 }
 
+/** The MCP server entry written into every host config.
+ *
+ *  Only the keys the hosts' schemas actually accept: `type` + `command` +
+ *  `args` (ZCode validates `mcp.servers.*` strictly and skips the WHOLE
+ *  server on an unknown key — `_note` / `_raoVersion` made the entry dead on
+ *  arrival; Claude Code reads `command`/`args` with extra keys ignored).
+ *  Anything rao needs to remember about the injection lives in the
+ *  manifest under the state dir, not in the host's config. */
 export function mcpEntry(): Record<string, unknown> {
   return {
+    type: "stdio",
     command: process.execPath,
     args: [cliEntryPath(), "mcp"],
-    _note: ENTRY_NOTE,
-    _raoVersion: RAO_VERSION,
   };
 }
 

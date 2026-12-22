@@ -883,3 +883,22 @@
 - 未改 MCP 工具契约/语义，Skill 无需更新（AGENTS.md §9）。
 - 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **290 个用例**
   （26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。
+
+## main follow-up (2026-12-22, patch 0005) — Agent MCP 条目与桥会话重建
+
+> 审查并合入补丁 `0005-agent-entry-and-bridge-reinit.patch`；记录见
+> `docs/DESIGN-V2.md` §19.11。
+
+- **ZCode 严格校验条目**：`mcpEntry()` 去掉 `_note`/`_raoVersion`/`ENTRY_NOTE`，
+  只写 `{type:"stdio", command, args}`；旧条目会被 ZCode 整条丢弃
+  (`config_mcp_server_invalid`)，升级后需重跑 `rao setup`。测试断言键集合仅
+  `args/command/type` 且 `type:"stdio"`。
+- **core 重启后的桥会话**：`Bridge` 在 404 且请求带旧 session 时 single-flight
+  `reinitialize()`（不带旧 session 头，解析新 session id/protocol，补发内部
+  `notifications/initialized`）并重试原请求一次；宿主再次 `initialize` 时先
+  `endSession()` + 清 `protocol`；成功日志写 stderr。
+- 测试：`tests/core-mcp.test.ts` 新增 2 例（模拟 core 丢全部 session 后同一桥
+  透明重建并返回 9 工具；宿主同会话 re-initialize 后 sessionCount=1）。
+- 未改 MCP 工具契约/语义，Skill 无需更新。
+- 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **293 个用例**
+  （26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。

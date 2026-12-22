@@ -11,7 +11,7 @@
 > 继续沿用 `DESIGN.md`、`PROTOCOL-NODE.md`；被移除与被替代的部分见 §16、§17。
 >
 > 文中标「待实测」的结论都没有在真机上验证过，对应的验证排在 §19.1 的 V0。
-> 各阶段的实施结果、与本文不一致之处分别由 §19.2–§19.10 记录；冲突时以实施
+> 各阶段的实施结果、与本文不一致之处分别由 §19.2–§19.11 记录；冲突时以实施
 > 记录为准。
 
 ---
@@ -1830,6 +1830,32 @@ SDK 里报 `Bad Request: Server not initialized` 并写 `mcp session error` 告�
 
 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **290 个用例**
 （26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。
+
+### 19.11 Agent 条目与桥重建补丁（2026-12-22）
+
+审查并合入补丁 `0005-agent-entry-and-bridge-reinit.patch`（基线 `a5c2968`），
+两个独立问题均确认存在：
+
+1. **MCP 条目带宿主不认识的键**：`mcpEntry()` 写 `_note`/`_raoVersion`；ZCode 对
+   `mcp.servers.*` 严格 schema 校验并丢弃整条 server（`config_mcp_server_invalid`），
+   导致工具永远不出现。修复：`mcpEntry()` 只写 `type:"stdio"` + `command` +
+   `args`；删除 `_note`/`_raoVersion`/`ENTRY_NOTE` 与 `RAO_VERSION` import；
+   注入记录仍只在 `manifest.json`。已注入旧条目的机器需重新执行 `rao setup`。
+2. **core 重启后 stdio 桥不重建 session**：桥持有旧 `Mcp-Session-Id`，core 重启
+   后返回 404，桥原样把错误给宿主，宿主会话永久不可用。修复：`Bridge` 记录请求
+   使用的旧 session id，收到 404 时 single-flight `reinitialize()`（不带旧 session
+   头，解析新 `Mcp-Session-Id` 与 `protocolVersion`，并补发内部
+   `notifications/initialized` 握手）后重试原请求一次；宿主再次 `initialize` 时
+   先 `DELETE` 旧 core session 并清空 `protocol`；重建成功日志
+   `[rao-mcp] core session expired; re-initialized` 写 stderr。
+
+测试：`tests/agents.test.ts` 校验条目只含 `args/command/type` 且 `type:"stdio"`；
+`tests/core-mcp.test.ts` 新增 2 例（模拟 core 重启后同一桥透明重建并返回 9 工具、
+宿主同一会话再次 initialize 开新 session 且旧 session 关闭）。
+
+验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **293 个用例**
+（26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。MCP 工具契约未变，
+Skill 无需更新（AGENTS.md §9）。
 
 ---
 
