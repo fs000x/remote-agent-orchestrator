@@ -902,3 +902,11 @@
 - 未改 MCP 工具契约/语义，Skill 无需更新。
 - 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **293 个用例**
   （26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。
+
+## milestone v2.1.0 (2026-12-22)
+
+- 分支 `release/v2.1.0`（从 `main` @ `8af17f4` 拉出），版本号统一升为
+  **2.1.0**（`src/version.ts`、`package.json`、`package-lock.json`、README、
+  DEPLOYMENT），annotated tag `v2.1.0`（见 `docs/DESIGN-V2.md` §19.12）。
+- 盘点包含 v2.0.0 + P1–P3 与全部后续修复/补丁 0003–0005、Skill v2 与契约守卫。
+- 本地验证：Windows 与 Linux 均 293 用例 + 三闸门全 PASS，CSP 构建检查通过。

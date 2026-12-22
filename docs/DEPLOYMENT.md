@@ -1,6 +1,6 @@
-# rao 部署手册（v2.0.0）
+# rao 部署手册（v2.1.0）
 
-> **v2.0.0 是硬切换**：没有密码，没有 SSH 传输，没有 `config/devices.json`
+> **v2.x（自 v2.0.0 起）是硬切换**：没有密码，没有 SSH 传输，没有 `config/devices.json`
 > 与 `rda_daemon.mjs`。每台机器装一个 `rao` 包（Node ≥ 20.19.0），用一张
 > `rao-join://` bundle 接入独立的 `rao server`。完整设计见
 > [DESIGN-V2.md](DESIGN-V2.md)；仓库不变量见 [../AGENTS.md](../AGENTS.md)，
@@ -24,10 +24,10 @@ rao core A（initiate / admin）     rao core B（execute）
 - 安装 `rao`（三个平台相同）：
 
 ```bash
-npm install -g rao@2.0.0                 # 发布包
+npm install -g rao@2.1.0                 # 发布包
 # 或从源码：
 npm ci && npm run build && npm install -g .
-rao --version                            # 2.0.0
+rao --version                            # 2.1.0
 ```
 
 > 源码构建需要 Node ≥ 20.19.0（Vite 5 的要求，也是 `engines` 下限）。发布包

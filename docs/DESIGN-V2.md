@@ -2,16 +2,17 @@
 
 > 状态：**已实施。P0 作为 v1.1.9 提交（分支
 > `feature/v1.1.9-p0-hardening`）；P1–P3 在分支 `feature/v2.0.0` 上提交，
-> 发布版本 v2.0.0。** Windows 与 Linux 全量用例与三个进程闸门通过；真实设备上的
+> 当前里程碑为 **v2.1.0**（分支 `release/v2.1.0`，annotated tag `v2.1.0`；
+> 见 §19.12）。** Windows 与 Linux 全量用例与三个进程闸门通过；真实设备上的
 > Linux systemd、Windows 任务计划与浏览器 UI 流程已验证；**macOS 未验证**（等
-> CI 首次运行与真机）。**　目标版本：**v2.0.0**　起草：2026-12-13
+> CI 首次运行与真机）。　起草：2026-12-13
 >
 > 本文是同日初版的修订版。改动来自对初版的可行性评审：补上 Windows，把 server
 > 做成可独立部署的形态，并把评审发现的问题逐条落成设计。goal 语义与事件模型
 > 继续沿用 `DESIGN.md`、`PROTOCOL-NODE.md`；被移除与被替代的部分见 §16、§17。
 >
 > 文中标「待实测」的结论都没有在真机上验证过，对应的验证排在 §19.1 的 V0。
-> 各阶段的实施结果、与本文不一致之处分别由 §19.2–§19.11 记录；冲突时以实施
+> 各阶段的实施结果、与本文不一致之处分别由 §19.2–§19.12 记录；冲突时以实施
 > 记录为准。
 
 ---
@@ -1856,6 +1857,28 @@ SDK 里报 `Bad Request: Server not initialized` 并写 `mcp session error` 告�
 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **293 个用例**
 （26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。MCP 工具契约未变，
 Skill 无需更新（AGENTS.md §9）。
+
+### 19.12 里程碑 v2.1.0（2026-12-22）
+
+**版本：v2.1.0**（`src/version.ts`、`package.json`、`package-lock.json`、
+README、DEPLOYMENT 一致；分支 `release/v2.1.0`，annotated tag `v2.1.0`）。
+把 v2.0.0 之后的全部工作固定为一个可回归的里程碑，之后的较大改动从该 tag/
+分支之外另行演进：
+
+- v2.0.0 + P1–P3（core、server、onboarding、Web UI、三平台安装器、doctor）
+- 评审修复：executor 内存保留/懒加载/热重配、server 授权/归属/审计轮询、
+  NodeLink 行上限与关联 ID、Web 配置结构化与 Server 管理补全
+- 补丁 0003：节点服务安装（sudo/SUDO_USER、属主、launchd 域/重装、环境快照
+  which、workspace caps）、审计 peer/时间
+- Skill v2 重写与 AGENTS.md §9 同步守卫、契约测试
+- 补丁 0004：MCP 流水线 initialize（stdio 桥串行化 + core 无 session 非
+  initialize POST 直接 400）
+- 补丁 0005：ZCode 严格 MCP 条目（仅 `type/command/args`）+ core 重启后桥
+  透明重建 session
+
+验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **293 个用例**
+（26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。macOS 未在本机
+验证；GitHub CI 尚未实跑。
 
 ---
 

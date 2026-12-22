@@ -7,7 +7,7 @@
 设计见 [docs/DESIGN-V2.md](docs/DESIGN-V2.md)；从零部署见
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
-- 当前版本：**2.0.0**（`src/version.ts` 为唯一版本来源）
+- 当前版本：**2.1.0**（里程碑版本，tag `v2.1.0`；`src/version.ts` 为唯一版本来源）
 - 运行时要求：Node.js **≥ 20.19.0**（`engines`；三平台一致）
 - 测试：**293 个用例**（单元 / 编排 / 引擎 / 链路 / 服务端 / 本地 API 与 MCP /
   安装器 / doctor / 审计 / Agent 注入与 Skill 契约 / Web 组件）+ 三个真实进程闸门
@@ -109,7 +109,7 @@ token。
 | `rao doctor` | 本地 Agent + 配置/凭据/core/链路/环境/平台检查 |
 | `rao env refresh` | 把当前 shell 的 PATH（Windows 加 PATHEXT）写入工具环境快照 |
 | `rao token rotate [--mcp]` | 轮换本地 API / MCP token |
-| `rao migrate [--runs <dir>]` | v1.1.x → v2.0.0 状态迁移（幂等） |
+| `rao migrate [--runs <dir>]` | v1.1.x → v2.x 状态迁移（幂等） |
 | `rao mcp` | MCP stdio 桥，转发到 `127.0.0.1:9731/mcp` |
 | `rao server …`（`rao-server` 入口、`rao registry` 别名） | 独立 server 与管理命令 |
 
