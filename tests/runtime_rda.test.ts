@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { GoalEngine, EXIT_TIMEOUT, runShell } from "../src/runtime/rda.mjs";
+import { GoalEngine, EXIT_TIMEOUT, nativeClaudeTarget, quoteWindowsArg, runShell } from "../src/runtime/rda.mjs";
 
 const RDA_PATH = fileURLToPath(new URL("../src/runtime/rda.mjs", import.meta.url));
 
@@ -357,6 +357,61 @@ describe("GoalEngine embedded", () => {
     const res = events.find((e) => e.kind === "result")?.data;
     expect(res?.status).toBe("success");
     expect(String(res?.summary)).toContain("env-snapshot-ok");
+    expect(code).toBe(0);
+  });
+
+  it("nativeClaudeTarget resolves the native claude.exe next to a Windows npm .cmd shim", async () => {
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const npmDir = join(dir, "npm");
+    const exe = join(npmDir, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+    mkdirSync(join(npmDir, "node_modules", "@anthropic-ai", "claude-code", "bin"), { recursive: true });
+    writeFileSync(exe, "");
+    const shim = join(npmDir, "claude.cmd");
+    writeFileSync(shim, "@echo off\r\n");
+    expect(nativeClaudeTarget(shim)).toBe(exe);
+    // .bat shims resolve the same way
+    expect(nativeClaudeTarget(shim.replace(/\.cmd$/, ".bat"))).toBe(exe);
+    // a non-shim path is left alone
+    expect(nativeClaudeTarget(exe)).toBeNull();
+    // a shim with no sibling native install is left alone
+    const lone = join(dir, "lone", "claude.cmd");
+    mkdirSync(join(dir, "lone"), { recursive: true });
+    writeFileSync(lone, "");
+    expect(nativeClaudeTarget(lone)).toBeNull();
+  });
+
+  it("quoteWindowsArg escapes quotes and trailing backslashes for cmd.exe command lines", () => {
+    expect(quoteWindowsArg("claude")).toBe('"claude"');
+    expect(quoteWindowsArg("C:\\Program Files\\claude.exe")).toBe('"C:\\Program Files\\claude.exe"');
+    expect(quoteWindowsArg('a"b')).toBe('"a\\"b"');
+    expect(quoteWindowsArg("a\\")).toBe('"a\\\\"');
+    expect(quoteWindowsArg('a\\"b')).toBe('"a\\\\\\"b"');
+  });
+
+  it("Windows: a .cmd claude shim with no sibling claude.exe runs through the cmd.exe fallback", async () => {
+    if (process.platform !== "win32") return;
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const fakeBin = join(dir, "winbin");
+    mkdirSync(fakeBin, { recursive: true });
+    const js = join(fakeBin, "fake-claude.js");
+    writeFileSync(js, "console.log(JSON.stringify({type:'result',subtype:'success',result:'cmd-fallback-ok'}));\n");
+    writeFileSync(join(fakeBin, "claude.cmd"), `@echo off\r\n"${process.execPath}" "${js}" %*\r\n`);
+    const events: any[] = [];
+    const engine = new GoalEngine({
+      protocol: "rao/1", goalId: "g-claude-cmd", deviceId: "x",
+      objective: "reply ok", agent: "claude", workspace: dir,
+    } as any, {
+      sink: (e) => events.push(e),
+      env: {
+        ...process.env,
+        PATH: `${fakeBin};${process.env.PATH ?? ""}`,
+        PATHEXT: process.env.PATHEXT || ".EXE;.CMD;.BAT",
+      },
+    });
+    const code = await engine.run();
+    const res = events.find((e) => e.kind === "result")?.data;
+    expect(res?.status).toBe("success");
+    expect(String(res?.summary)).toContain("cmd-fallback-ok");
     expect(code).toBe(0);
   });
 

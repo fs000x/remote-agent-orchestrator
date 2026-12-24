@@ -12,7 +12,7 @@
 > 继续沿用 `DESIGN.md`、`PROTOCOL-NODE.md`；被移除与被替代的部分见 §16、§17。
 >
 > 文中标「待实测」的结论都没有在真机上验证过，对应的验证排在 §19.1 的 V0。
-> 各阶段的实施结果、与本文不一致之处分别由 §19.2–§19.12 记录；冲突时以实施
+> 各阶段的实施结果、与本文不一致之处分别由 §19.2–§19.13 记录；冲突时以实施
 > 记录为准。
 
 ---
@@ -1879,6 +1879,36 @@ README、DEPLOYMENT 一致；分支 `release/v2.1.0`，annotated tag `v2.1.0`）
 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **293 个用例**
 （26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。macOS 未在本机
 验证；GitHub CI 尚未实跑。
+
+### 19.13 补丁 0006：Windows claude `.cmd` 启动（2026-12-24）
+
+**问题**：Windows 上 npm 安装的 `claude` 是 `claude.cmd` shim，`which()` 返回
+该路径；Node ≥18.20/20.12（CVE-2024-27980）禁止无 shell 直接 `spawn` `.cmd/.bat`，
+抛 `EINVAL`，executor 的 `agent: "claude"` 在 Windows 上不可用。
+
+**修复**（`src/runtime/rda.mjs`，版本号不变，仍为 v2.1.0 之后的补丁）：
+
+- `nativeClaudeTarget(bin)`：当解析结果是 `.cmd/.bat` 时，检查同目录
+  `node_modules/@anthropic-ai/claude-code/bin/claude.exe`，存在则改用它，避免
+  经过 cmd.exe。
+- `quoteWindowsArg(arg)`：按 MSVCRT 规则双引号包裹并转义引号/尾随反斜杠。
+- Windows 候选表补 `%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`
+  （`this.env.APPDATA` 优先，退回 `process.env.APPDATA`/home）与
+  `~/.local/bin/claude.exe`。
+- 仍只能拿到 `.cmd/.bat`（无原生 exe）时，经 `ComSpec`/`cmd.exe`
+  `/d /s /c "<命令>"` 且 `windowsVerbatimArguments: true` 启动；保留
+  stdin=ignore、存在性检查、detached/进程树回收，POSIX 路径不变；参数表不含
+  argv[0]（§4.7）。
+
+**测试**（`tests/runtime_rda.test.ts`，3 例）：`nativeClaudeTarget` 解析原生 exe；
+`quoteWindowsArg` 引号与尾随反斜杠转义；Windows-only 集成用例在假 `claude.cmd`
+且无原生 exe 时走 cmd.exe 兜底并拿到 `cmd-fallback-ok`（非 win32 跳过）。
+`this.env.APPDATA` 回退与集成用例为合入时补充，其余按补丁。
+
+**接口影响**：MCP 工具契约、错误码、状态字段均未变，Skill 无需更新（AGENTS.md §9）。
+
+验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **296 个用例**
+（26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。
 
 ---
 

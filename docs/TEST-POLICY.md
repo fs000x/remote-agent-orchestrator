@@ -9,7 +9,7 @@ v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
 |---|---|---|---|
 | L1 单元 | `tests/protocol` / `tests/ledger` / `tests/policy` / `tests/core-foundation` / `tests/migrate` / `tests/doctor` / `tests/installers` / `tests/server-cli-config` / `tests/agents` | 无 | schema、账本、执行策略与路径规范化、配置/凭据/日志、迁移、doctor 平台检查分支、三平台安装器产物（不注册系统服务）、server CLI 配置路径、Agent 注入与 Skill/MCP 工具契约同步 |
 | L2 编排 | `tests/orchestrator` / `tests/core-recovery` | Fake 传输 | 生命周期、粘性终态、预算、槽位、DAG、报告、派发即落盘、恢复、清理、drain |
-| L3 引擎与执行端 | `tests/runtime_rda` / `tests/executor` / `tests/shell-invocation` | 无 | rda.mjs 引擎、进程树回收、core 内 executor（策略拒绝、去重、attach、注入、EXECUTOR_RESTARTED）、shell 调用 |
+| L3 引擎与执行端 | `tests/runtime_rda` / `tests/executor` / `tests/shell-invocation` | 无 | rda.mjs 引擎（含 Windows claude `.cmd` 解析 / cmd.exe 兜底）、进程树回收、core 内 executor（策略拒绝、去重、attach、注入、EXECUTOR_RESTARTED）、shell 调用 |
 | L4 传输与链路 | `tests/server-v2` / `tests/core-cluster` / `tests/crypto-noise` / `tests/relay` | 仅 127.0.0.1 | rao-link/2 注册/确认/替换/撤销/bundle 拒绝路径、管理帧与 local-admin、路由与台账重建、双 core 端到端、盲转发 |
 | L5 本地面 | `tests/core-http` / `tests/core-mcp` / `tests/jsonfile-rename` / `tests/esm-guard` / `web/src/app.test.tsx` | 仅回环 / jsdom | 本地 API + SSE + Host/Origin 守卫、`/api/join` 与 `/api/remote/*`、静态 UI/CSP 托管、MCP over HTTP（每会话、双客户端、断开续取）、stdio 桥、原子写重试、静态门禁、Web UI 组件（token 门、页面渲染、表单） |
 | L6 进程闸门 | `scripts/core-verify.mjs` / `scripts/cli-verify.mjs` / `scripts/cluster-verify.mjs` | 仅回环 + 本机多进程 | 真实 core 进程（单实例、鉴权、MCP、桥、drain）；CLI 生命周期、token、自动拉起、版本握手；集群（init/bundle/join/run/重启恢复/revoke/audit） |
@@ -92,6 +92,11 @@ v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
     `remote_dispatch_dag`/「不是沙箱」等关键约束，且不含旧 `RDA` / `6 个 MCP 工具`
     文案；修改工具或语义必须同步 SKILL.md（AGENTS.md §9）。
 
+24. Windows claude 启动：`nativeClaudeTarget` 把 npm `.cmd` shim 映射到同包
+    `bin/claude.exe`（存在时优先）；`quoteWindowsArg` 按 MSVCRT 规则转义引号与
+    尾随反斜杠；无原生 exe 时 Windows-only 集成用例以假 `claude.cmd` 验证经
+    `cmd.exe /d /s /c` 兜底能跑出 result；POSIX 路径不变。
+
 ## 环境卫生（Windows 教训）
 
 - 所有状态目录走 `RAO_STATE_DIR`/HOME 重定向到 `mkdtemp`；用例结束恢复环境。
@@ -118,7 +123,7 @@ v2.0.0 起按 `docs/DESIGN-V2.md` §17.2 修订。）
 
 ## 当前基线
 
-- 单元/集成：**293 个用例**（`npx vitest run` 全绿；26 文件，含 web 组件 10、
+- 单元/集成：**296 个用例**（`npx vitest run` 全绿；26 文件，含 web 组件 10、
   installers 24、doctor 10、audit 1、agents 11、server-cli-config 1），Windows 与
   Linux（Ubuntu 20.04，Node 20.20.2）都跑过全量；macOS 由 CI 矩阵覆盖（尚未在
   GitHub 上运行过）。

@@ -910,3 +910,23 @@
   DEPLOYMENT），annotated tag `v2.1.0`（见 `docs/DESIGN-V2.md` §19.12）。
 - 盘点包含 v2.0.0 + P1–P3 与全部后续修复/补丁 0003–0005、Skill v2 与契约守卫。
 - 本地验证：Windows 与 Linux 均 293 用例 + 三闸门全 PASS，CSP 构建检查通过。
+
+## patch 0006 (2026-12-24)
+
+- **Windows `agent: "claude"` spawn EINVAL**：npm 安装的 `claude` 在 Windows 上
+  是 `claude.cmd` shim，Node 18.20/20.12+（CVE-2024-27980）拒绝无 shell 直接
+  spawn `.cmd/.bat`，导致 executor 选到 `claude.cmd` 即失败。修复按补丁合入 `main`：
+  - `src/runtime/rda.mjs`：新增 `nativeClaudeTarget()`（`.cmd/.bat` 同目录
+    `node_modules/@anthropic-ai/claude-code/bin/claude.exe` 存在则优先改用原生
+    exe）与 `quoteWindowsArg()`（MSVCRT 引号/反斜杠转义）；Windows 候选表补
+    `%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`（优先取 `this.env.APPDATA`）与
+    `~/.local/bin/claude.exe`；仍只有 `.cmd/.bat` 时经 `ComSpec`/`cmd.exe
+    /d /s /c` + `windowsVerbatimArguments` 启动，保留 stdin=ignore、
+    windowsHide 与进程树回收，POSIX 路径不变。
+  - 测试：`tests/runtime_rda.test.ts` 新增 3 例——`nativeClaudeTarget` 解析、
+    `quoteWindowsArg` 转义，以及 Windows-only 集成用例（假 `claude.cmd` 无原生
+    exe 时经 cmd.exe 兜底输出 `cmd-fallback-ok`；非 win32 跳过）。
+  - MCP 工具契约与 Skill 未变（AGENTS.md §9 无需更新）。
+- 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **296 个用例**
+  （26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过；版本号保持 2.1.0，
+  不动 `v2.1.0` tag。

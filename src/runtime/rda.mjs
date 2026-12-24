@@ -16,7 +16,7 @@ import {
   readFileSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { tmpdir, homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -212,6 +212,46 @@ function which(name, env = null) {
     }
   }
   return null;
+}
+
+/** Windows npm installs a CLI as a `.cmd` shim in <prefix>\npm (the real
+ *  executable lives under node_modules\@anthropic-ai\claude-code\bin).
+ *  Node refuses to spawn `.cmd`/`.bat` without a shell — EINVAL — so prefer
+ *  the native executable sitting next to the shim. Returns null when `bin`
+ *  is not a shim or the native target does not exist. */
+export function nativeClaudeTarget(bin) {
+  try {
+    if (!/\.(cmd|bat)$/i.test(bin)) return null;
+    const exe = join(dirname(bin), "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+    return existsSync(exe) ? exe : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Quote one argument for a `cmd.exe /d /s /c` command line (CreateProcess /
+ *  MSVCRT rules: backslashes before a quote are doubled, quotes escaped). */
+export function quoteWindowsArg(arg) {
+  const s = String(arg);
+  let out = '"';
+  let backslashes = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\") {
+      backslashes++;
+      out += ch;
+    } else if (ch === '"') {
+      // already emits `backslashes` of them; total before the quote must be 2n+1
+      out += "\\".repeat(backslashes + 1) + '"';
+      backslashes = 0;
+    } else {
+      backslashes = 0;
+      out += ch;
+    }
+  }
+  // already emits n; total before the closing quote must be 2n
+  out += "\\".repeat(backslashes);
+  return `${out}"`;
 }
 
 function sleep(ms) {
@@ -533,6 +573,16 @@ export class GoalEngine {
         join(homedir(), ".local/bin/claude"),
         join(homedir(), ".claude/local/claude"),
       ];
+      if (process.platform === "win32") {
+        // npm global prefix on Windows: %APPDATA%\npm\node_modules\...
+        const appData = (this.env && this.env.APPDATA)
+          || process.env.APPDATA
+          || join(homedir(), "AppData", "Roaming");
+        cands.push(
+          join(appData, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"),
+          join(homedir(), ".local", "bin", "claude.exe"),
+        );
+      }
       for (const cand of cands) {
         try {
           if (existsSync(cand)) { claudeBin = cand; break; }
@@ -546,6 +596,11 @@ export class GoalEngine {
       });
       return this.finish(ST_FAILED, "claude CLI not found on device");
     }
+    // Windows npm shim is <prefix>\npm\claude.cmd; Node refuses to spawn a
+    // .cmd/.bat without a shell (EINVAL), so use the native claude.exe next
+    // to it when present (the shim just execs that file).
+    const nativeTarget = nativeClaudeTarget(claudeBin);
+    if (nativeTarget) claudeBin = nativeTarget;
     const c = this.constraints;
     const maxTurns = Number(c.maxSteps ?? DEFAULTS.maxSteps);
     const timeoutMs = Number(c.timeoutMs ?? DEFAULTS.timeoutMs);
@@ -571,11 +626,23 @@ export class GoalEngine {
     });
     let proc;
     try {
-      proc = spawn(claudeBin, cmd, treeSpawnOptions({
+      // Still a .cmd/.bat (no native exe beside it): run it through cmd.exe.
+      // spawn of a batch file without a shell throws EINVAL on Windows.
+      let spawnFile = claudeBin;
+      let spawnArgs = cmd;
+      let verbatim = false;
+      if (process.platform === "win32" && /\.(cmd|bat)$/i.test(claudeBin)) {
+        spawnFile = (this.env && this.env.ComSpec) || process.env.ComSpec || "cmd.exe";
+        spawnArgs = ["/d", "/s", "/c",
+          `"${[claudeBin, ...cmd].map(quoteWindowsArg).join(" ")}"`];
+        verbatim = true;
+      }
+      proc = spawn(spawnFile, spawnArgs, treeSpawnOptions({
         cwd,
         env: this.env || undefined,
         stdio: ["ignore", "pipe", "pipe"], // DEVNULL stdin
         windowsHide: true,
+        ...(verbatim ? { windowsVerbatimArguments: true } : {}),
       }));
     } catch (err) {
       this.emit(KIND_ERROR, { message: `claude spawn failed: ${err}`, fatal: true });

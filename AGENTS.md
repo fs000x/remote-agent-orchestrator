@@ -74,6 +74,9 @@
     与换行符同段到达时不存在「未结束的部分」可查）。
 12. **管理类命令只接受回环来源加管理令牌/本机管理令牌**；注册/bundle token
     不是管理凭据。管理帧只有 `admin` 角色或本机 `local-admin` 连接可发。
+13. **Windows 不得直接 `spawn` `.cmd/.bat`**（Node CVE-2024-27980 起 EINVAL）：
+    `agent: "claude"` 优先解析 npm 包旁的原生 `claude.exe`；只能拿到 `.cmd/.bat`
+    时经 `cmd.exe /d /s /c` + `windowsVerbatimArguments` 并做 MSVCRT 引号转义。
 
 ## 5. 幂等与错误码（P1 borrow，normative）
 
