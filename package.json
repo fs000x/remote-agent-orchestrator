@@ -1,6 +1,6 @@
 {
   "name": "rao",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Remote Agent Orchestrator — dispatch goals to semi-autonomous agents on remote devices (MCP server for ZCode/Claude/Codex)",
   "type": "module",
   "license": "MIT",

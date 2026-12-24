@@ -2,8 +2,8 @@
 
 > 状态：**已实施。P0 作为 v1.1.9 提交（分支
 > `feature/v1.1.9-p0-hardening`）；P1–P3 在分支 `feature/v2.0.0` 上提交，
-> 当前里程碑为 **v2.1.0**（分支 `release/v2.1.0`，annotated tag `v2.1.0`；
-> 见 §19.12）。** Windows 与 Linux 全量用例与三个进程闸门通过；真实设备上的
+> 当前版本为 **v2.1.1**（annotated tag `v2.1.1`；见 §19.14；v2.1.0 里程碑见
+> §19.12）。** Windows 与 Linux 全量用例与三个进程闸门通过；真实设备上的
 > Linux systemd、Windows 任务计划与浏览器 UI 流程已验证；**macOS 未验证**（等
 > CI 首次运行与真机）。　起草：2026-12-13
 >
@@ -12,7 +12,7 @@
 > 继续沿用 `DESIGN.md`、`PROTOCOL-NODE.md`；被移除与被替代的部分见 §16、§17。
 >
 > 文中标「待实测」的结论都没有在真机上验证过，对应的验证排在 §19.1 的 V0。
-> 各阶段的实施结果、与本文不一致之处分别由 §19.2–§19.13 记录；冲突时以实施
+> 各阶段的实施结果、与本文不一致之处分别由 §19.2–§19.14 记录；冲突时以实施
 > 记录为准。
 
 ---
@@ -1909,6 +1909,15 @@ README、DEPLOYMENT 一致；分支 `release/v2.1.0`，annotated tag `v2.1.0`）
 
 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **296 个用例**
 （26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过。
+
+### 19.14 补丁版本 v2.1.1（2026-12-24）
+
+**版本：v2.1.1**（`src/version.ts`、`package.json`、`package-lock.json`、
+README、DEPLOYMENT 一致；annotated tag `v2.1.1`）。内容为 v2.1.0 之后的补丁
+0006（Windows `agent: "claude"` 的 `.cmd` shim 启动：优先原生 `claude.exe`，
+否则经 `cmd.exe /d /s /c` + MSVCRT 引号转义兜底，见 §19.13）与对应文档记录。
+接口无变化（MCP 工具与 Skill 未变），验证基线同 §19.13：Windows 与 Linux 均为
+**296 个用例**（26 文件）+ 三个进程闸门全部 PASS。
 
 ---
 

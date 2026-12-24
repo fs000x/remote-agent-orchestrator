@@ -930,3 +930,11 @@
 - 验证：Windows 与 Linux（Ubuntu 20.04，Node 20.20.2）均为 **296 个用例**
   （26 文件）全绿，三个进程闸门全部 PASS，CSP 构建检查通过；版本号保持 2.1.0，
   不动 `v2.1.0` tag。
+
+## release v2.1.1 (2026-12-24)
+
+- 补丁版本：版本号统一升为 **2.1.1**（`src/version.ts`、`package.json`、
+  `package-lock.json`、README、DEPLOYMENT），annotated tag `v2.1.1`（见
+  `docs/DESIGN-V2.md` §19.14）。
+- 包含补丁 0006（Windows `claude.cmd` 启动修复）及文档/不变量记录；接口无变。
+- 验证：Windows 与 Linux 均 296 用例 + 三闸门全 PASS，CSP 构建检查通过。
